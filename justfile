@@ -2048,6 +2048,83 @@ quote-ccip-fee-by-amount:
     done
     exit $rc
 
+# Resolve, LIVE, the Chainlink-operated CCIP contracts a sync actually rides — the part of the system
+# this repo neither deploys nor pins. Chainlink rotates ramps without any change on our side (the
+# lanes moved to OnRamp/OffRamp 2.0.0 while the docs still said v1.5/v1.6), so
+# docs/platform-contracts-and-execution-frames.md cites this recipe instead of trusting a table.
+#
+# Per lane: the L2 Router's OnRamp for the Ethereum selector, then every OffRamp the L1 Router admits
+# for that lane's selector with its typeAndVersion. An OffRamp is marked DELIVERS only when its own
+# source-chain config lists the lane's OnRamp (2.0.0 ABI); an OffRamp that does not decode with that
+# ABI is printed as "pairing not checked", never as inactive. For the delivering OffRamp it also prints
+# the two gas constants baked into it and the L1 WETH token pool.
+#
+# Nothing is hardcoded: routers, selectors and WETH come from config/state/ethereum.inputs.yaml and
+# the per-lane inputs (via `_l2-input-anchor`), echoed up front. Read-only. Full addresses always shown.
+#
+# Needs: an Ethereum-mainnet RPC (L1_RPC_URL → RPC_ETHEREUM_REMOTE → RPC_ETHEREUM, as resolve_l1_rpc)
+# and per lane L2_<NET>_RPC_URL → RPC_<NET>_REMOTE → RPC_<NET>. A lane without an RPC still lists its
+# admitted OffRamps but cannot be paired; the recipe then exits non-zero.
+#
+# Usage: just ccip-lane-contracts
+ccip-lane-contracts:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    cd "{{justfile_directory()}}"
+    command -v yq >/dev/null 2>&1 || { echo "yq (mikefarah) is required" >&2; exit 1; }
+    source script/shared/cre-env.sh
+    L1_RPC="$(resolve_l1_rpc)" || exit 1
+    l1() { yq ".. | select(anchor == \"$1\")" config/state/ethereum.inputs.yaml | tr -d '"'; }
+    ver() { cast call "$1" 'typeAndVersion()(string)' --rpc-url "$2" 2>/dev/null | tr -d '"' || true; }
+    L1_ROUTER="$(l1 l1CcipRouter)"; L1_WETH="$(l1 l1Weth)"
+    echo "Resolved from config/state/*.inputs.yaml:"
+    echo "  L1 router = ${L1_ROUTER} ($(ver "$L1_ROUTER" "$L1_RPC"))   L1 WETH = ${L1_WETH}"
+    admitted="$(cast call "$L1_ROUTER" 'getOffRamps()((uint64,address)[])' --rpc-url "$L1_RPC" 2>&1)" \
+      || { echo "getOffRamps() failed: ${admitted}" >&2; exit 1; }
+
+    rc=0
+    for net in optimism arbitrum base linea; do
+      u="$(echo "$net" | tr '[:lower:]' '[:upper:]')"
+      src_sel="$(l1 "${net}CcipChainSelector")"
+      eth_sel="$(just _l2-input-anchor "$net" ethMainnetCcipChainSelector)"
+      l2_router="$(just _l2-input-anchor "$net" l2CcipRouter)"
+      alias="L2_${u}_RPC_URL"; remote="RPC_${u}_REMOTE"; local_rpc="RPC_${u}"
+      l2_rpc="${!alias:-${!remote:-${!local_rpc:-}}}"
+      echo "──── ${net} (selector ${src_sel}) ────"
+      echo "  L2 router  = ${l2_router}"
+      onramp=""
+      if [[ -n "$l2_rpc" ]] && onramp="$(cast call "$l2_router" 'getOnRamp(uint64)(address)' "$eth_sel" --rpc-url "$l2_rpc" 2>/dev/null)"; then
+        echo "  L2 OnRamp  = ${onramp} ($(ver "$onramp" "$l2_rpc"))"
+      else
+        echo "  L2 OnRamp  = (not resolved — set ${alias} or ${remote}); OffRamps below cannot be paired"; onramp=""; rc=1
+      fi
+      delivers=0
+      while read -r ramp; do
+        [[ -n "$ramp" ]] || continue
+        note="pairing not checked (pre-2.0.0 ABI)"
+        if cfg="$(cast call "$ramp" 'getSourceChainConfig(uint64)((address,bool,bytes[],address[],address[]))' "$src_sel" --rpc-url "$L1_RPC" 2>/dev/null)"; then
+          lc_cfg="$(echo "$cfg" | tr '[:upper:]' '[:lower:]')"; lc_on="$(echo "${onramp#0x}" | tr '[:upper:]' '[:lower:]')"
+          if [[ -n "$onramp" && "$lc_cfg" == *"$lc_on"* ]]; then
+            note="DELIVERS — its source config lists this lane's OnRamp"; delivers=1
+            st="$(cast call "$ramp" 'getStaticConfig()((uint64,uint16,address,address,uint32))' --rpc-url "$L1_RPC" 2>/dev/null | tr -d '(),')"
+            read -r _ _ gas_exact _ tar gas_buf _ <<<"$st"
+            pool="$(cast call "$tar" 'getPool(address)(address)' "$L1_WETH" --rpc-url "$L1_RPC" 2>/dev/null)"
+            extra="      gasForCallExactCheck=${gas_exact} maxGasBufferToUpdateState=${gas_buf}"$'\n'"      tokenAdminRegistry=${tar}"$'\n'"      L1 WETH pool=${pool} ($(ver "$pool" "$L1_RPC"))"
+          else
+            note="admitted, does not list this lane's OnRamp"; extra=""
+          fi
+        else
+          extra=""
+        fi
+        echo "  L1 OffRamp = ${ramp} ($(ver "$ramp" "$L1_RPC")) — ${note}"
+        [[ -z "$extra" ]] || echo "$extra"
+      done < <(echo "$admitted" | grep -oE "\(${src_sel} \[[^]]*\], 0x[0-9a-fA-F]{40}\)" | grep -oE '0x[0-9a-fA-F]{40}')
+      if [[ -n "$onramp" && "$delivers" -eq 0 ]]; then
+        echo "  ⚠ no admitted OffRamp was shown to list this lane's OnRamp — inspect the pre-2.0.0 ramps by hand"; rc=1
+      fi
+    done
+    exit $rc
+
 # Post-migration at-a-glance health snapshot: reads the ON-CHAIN-READABLE rows of docs/monitoring.md
 # across all four lanes + L1 in ONE pass, so an operator can SEE live state before the dedicated
 # monitoring/indexer system exists. A SUBSET by design — split by what is actually one-shot readable:
