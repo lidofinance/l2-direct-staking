@@ -1,5 +1,5 @@
 import { activityProgress, refreshActivity, renderActivity, setActivityTabActive, updateActivityUpd } from './activity.js';
-import { refreshAutomationLogs, refreshAutomationState } from './automation.js';
+import { refreshAutomationAttempts, refreshAutomationLogs, refreshAutomationState } from './automation.js';
 import { cdFiles, cdTakeFile, decodeCalldataInput, refreshCalldata, renderArtifactChecks } from './calldata.js';
 import { LANES } from './config.js';
 import { refreshOverviewAccess } from './core.js';
@@ -32,6 +32,10 @@ async function refreshAll() {
       refreshAutomationLogs(),
     ]);
   })();
+  // Not awaited with the rest: the forwarder is the busiest contract this page reads, and its log is the
+  // slowest read. It draws when it lands (lanes say "attempts unread" until then) instead of holding
+  // the next refresh of every tab behind it. Never rejects; an overlapping call joins the one in flight.
+  refreshAutomationAttempts();
   updateActivityUpd();
   try {
     await refreshAllPromise;
@@ -50,7 +54,7 @@ async function refreshView(view) {
     if (view === 'activity') await refreshActivity();
     else if (refreshAllPromise) await refreshAllPromise;
     else if (view === 'shuttle') await refreshShuttles();
-    else if (view === 'automation') await Promise.all([refreshAutomationState().then(refreshCalldata), refreshAutomationLogs()]);
+    else if (view === 'automation') await Promise.all([refreshAutomationState().then(refreshCalldata), refreshAutomationLogs(), refreshAutomationAttempts()]);
     else if (view === 'main') await Promise.all([refreshOverviewAccess(), refreshSyncVolume()]);
     else await refreshOverviewAccess();
   } finally {
@@ -81,7 +85,7 @@ document.addEventListener('click', event => {
   // Buttons inside re-rendered markup; module functions are out of reach of inline handlers.
   const action = event.target.closest('[data-action]');
   if (action?.dataset.action === 'activity-retry') { action.disabled = true; refreshActivity(); }
-  if (action?.dataset.action === 'automation-retry') { action.disabled = true; refreshAutomationLogs(); }
+  if (action?.dataset.action === 'automation-retry') { action.disabled = true; refreshAutomationLogs(); refreshAutomationAttempts(); }
 });
 selectTab(location.hash.slice(1));
 

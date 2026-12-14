@@ -64,6 +64,7 @@ export const LANES = [
     sender: '0x328de900860816d29D1367F6903a24D8ed40C997', proxyAdmin: '0x4c8c4A15c1e810e481c412A9B06Be5f79dC02192',
     gov: '0xEfa0dB536d2c8089685630fafe88CF7805966FC3', oldAutomation: '0x3776CC14ce997827F7A87091018Daa1739dc2790',
     creForwarder: '0xF8344CFd5c43616a4366C34E3EEE75af79a74482',
+    attempts: { rpc: 'https://mainnet.optimism.io', range: 10_000, tail: 130_000 },
     weth: '0x4200000000000000000000000000000000000006', wsteth: '0x1F32b1c2345538c0c6f582fCB022739c4A194Ebb' },
   { name: 'Arbitrum', chainId: 42161, logo: LOGOS.arbitrum, rpc: 'https://arbitrum-one-rpc.publicnode.com', explorer: 'https://arbiscan.io',
     logsRpc: 'https://arb1.arbitrum.io/rpc', logsBlockRange: 10_000_000, automationFromBlock: 489061820,
@@ -72,6 +73,7 @@ export const LANES = [
     sender: '0x72229141D4B016682d3618ECe47c046f30Da4AD1', proxyAdmin: '0x5B42aEbFe95247f1d22e282831e2A513bF050217',
     gov: '0x1dcA41859Cd23b526CBe74dA8F48aC96e14B1A29', oldAutomation: '0x7EbD06BF137077fF5EE858ca6368dBd95DB7c66A',
     creForwarder: '0xF8344CFd5c43616a4366C34E3EEE75af79a74482',
+    attempts: { rpc: 'https://arb1.arbitrum.io/rpc', range: 1_000_000, tail: 1_000_000 },
     weth: '0x82aF49447D8a07e3bd95BD0d56f35241523fBab1', wsteth: '0x5979D7b546E38E414F7E9822514be443A4800529' },
   { name: 'Base', chainId: 8453, logo: LOGOS.base, rpc: 'https://base-rpc.publicnode.com', explorer: 'https://basescan.org',
     bs: 'https://base.blockscout.com', receiptsRpc: 'https://mainnet.base.org', automationRpc: 'https://base-rpc.publicnode.com',
@@ -81,6 +83,7 @@ export const LANES = [
     sender: '0x328de900860816d29D1367F6903a24D8ed40C997', proxyAdmin: '0x4c8c4A15c1e810e481c412A9B06Be5f79dC02192',
     gov: '0x0E37599436974a25dDeEdF795C848d30Af46eaCF', oldAutomation: '0x3776CC14ce997827F7A87091018Daa1739dc2790',
     creForwarder: '0xF8344CFd5c43616a4366C34E3EEE75af79a74482',
+    attempts: { rpc: 'https://base-rpc.publicnode.com', range: 50_000, tail: 1_300_000 },
     weth: '0x4200000000000000000000000000000000000006', wsteth: '0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452' },
   { name: 'Linea', chainId: 59144, logo: LOGOS.linea, rpc: 'https://linea-rpc.publicnode.com', explorer: 'https://lineascan.build',
     logsRpc: 'https://linea.gateway.tenderly.co', logsBlockRange: 50_000_000, automationFromBlock: 31560854,
@@ -89,6 +92,7 @@ export const LANES = [
     sender: '0x328de900860816d29D1367F6903a24D8ed40C997', proxyAdmin: '0x4c8c4A15c1e810e481c412A9B06Be5f79dC02192',
     gov: '0x74Be82F00CC867614803ffd7f36A2a4aF0405670', oldAutomation: '0x9c27c304cFdf0D9177002ff186A4aE0A5489Aace',
     creForwarder: '0x9eF6468C5f37b976E57d52054c693269479A784d',
+    attempts: { rpc: 'https://linea.gateway.tenderly.co', range: 100_000, tail: 22_000 },
     weth: '0xe5D7C2a44FfDDf6b295A15c148167daaAf5Cf34f', wsteth: '0xB5beDd42000b71FddE22D3eE8a79Bd49A568fC8F' },
   // No per-lane workflow name here any more: one registration drives all four lanes, and its name is
   // CRE_WORKFLOW_NAME, not a property of the lane.
@@ -132,3 +136,13 @@ NAMES[COMMON_DEPLOYED.pool.toLowerCase()] = 'OraclePool';
 NAMES[COMMON_DEPLOYED.retiredSyncTrigger.toLowerCase()] = 'retired SyncTrigger';
 
 export const SYNC_TOPIC = '0x2826f7440c9ba1050bcd2c586a60551875ac8951ec73f01df55ef00b59ae1a9c';
+// ReportProcessed(address indexed receiver, bytes32 indexed workflowExecutionId, bytes2 indexed reportId, bool result)
+// — emitted by the CRE forwarder for every report it routes, with the receiver call's outcome. The one
+// on-chain trace of a report that REVERTED: CREReceiver itself logs only on success. Each lane's
+// `attempts` above says where that log can be read from a browser — the forwarder is shared by every CRE
+// consumer on the chain, so the public endpoints cap the range (Optimism: 10,000 blocks) or time out on a
+// wide one (Arbitrum past ~1M). `tail` is the least history kept in view: three days of blocks at the
+// rate each chain produced them on 2026-12-13 — Optimism 2 s, Arbitrum 0.29 s, Base 0.2 s, Linea 12 s. A
+// chain that speeds up shortens the window in time; it never shortens it below a few hours, which still
+// holds the hourly reports a failing lane keeps producing.
+export const REPORT_PROCESSED_TOPIC = '0x3617b009e9785c42daebadb6d3fb553243a4bf586d07ea72d65d80013ce116b5';

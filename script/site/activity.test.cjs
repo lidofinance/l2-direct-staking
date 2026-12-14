@@ -212,6 +212,31 @@ test('RPC log requests honor a lane-specific block range', async () => {
     [[1, 10000], [10001, 20000], [20001, 25000]]);
 });
 
+test('log pages a window has moved past are dropped from the cache', async () => {
+  const { LANES, rpcHistoryLogs } = await modules();
+  const L = { ...LANES[0], logsRpc: 'https://logs.example', logsBlockRange: 10000 };
+  const key = (lane, address, first, last) => 'dsw.logs.v1:' + JSON.stringify([lane.chainId, lane.logsRpc, address, [], first, last]);
+  const store = new Map([
+    [key(L, '0x123', 3, 10002), '[]'],          // same read, bounds no call will ask for again
+    [key(L, '0x123', 10000, 19999), '[]'],      // same read, a page of this call
+    [key(L, '0x456', 3, 10002), '[]'],          // another contract's log
+    ['unrelated', 'x'],
+  ]);
+  const previous = globalThis.localStorage;
+  globalThis.localStorage = {
+    get length() { return store.size; }, key: i => [...store.keys()][i] ?? null,
+    getItem: k => store.get(k) ?? null, setItem: (k, v) => { store.set(k, v); }, removeItem: k => { store.delete(k); },
+  };
+  try {
+    globalThis.fetch = jsonRpc(() => []);
+    await rpcHistoryLogs(L, '0x123', [], 10000, 32000);
+  } finally { globalThis.localStorage = previous; }
+  assert.deepEqual([...store.keys()].sort(), [
+    key(L, '0x123', 10000, 19999), key(L, '0x123', 20000, 29999),   // 20000–29999 is behind the reorg window and now cached
+    key(L, '0x456', 3, 10002), 'unrelated',
+  ].sort());
+});
+
 test('missing timestamps fail without advancing progress', async () => {
   const { LANES } = await modules();
   const saved = await progress();

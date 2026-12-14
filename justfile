@@ -699,7 +699,7 @@ record-cre-workflow-id network workflow_id:
     echo "Recorded $NETWORK CRE workflow ID in $OUT"
 
 # What does the CRE WorkflowRegistry actually say? Keyless, read-only, no .env needed — the CLI
-# mirror of the dashboard's Automation tab (docs/dashboard-automation-tab.md §1).
+# mirror of the registry reads on the dashboard's Automation tab (site/README.md).
 #
 # It ENUMERATES `getWorkflowListByOwner` rather than reading the pinned IDs, because `workflowId` is
 # content-derived: every `upsertWorkflow` mints a new one, so a pin-first read reports a stale repo
@@ -860,10 +860,11 @@ cre-registry-status:
       fi
     done
     echo
-    echo "Not readable here (see docs/dashboard-automation-tab.md §6): DON liveness (no heartbeat;"
+    echo "Not readable here: DON liveness (no heartbeat;"
     echo "idle and dead are indistinguishable), registered artifact CONTENT (binaryUrl/configUrl are"
-    echo "403-gated), CRE credit balance (dashboard-only), and report REJECTIONS (the forwarder"
-    echo "absorbs receiver reverts, so InvalidAuthor leaves no log)."
+    echo "403-gated), CRE credit balance (dashboard-only), and report REJECTIONS (CREReceiver logs"
+    echo "nothing on a revert; the forwarder's ReportProcessed(result=false) is the only trace — the"
+    echo "dashboard reads it as SYNC FAILED, see site/README.md)."
     exit $rc
 
 # Rewrite the CRE workflow config for the current network with the deployed SyncTrigger
