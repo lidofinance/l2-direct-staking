@@ -9,7 +9,7 @@
   },
   "license": "Apache-2.0",
   "dependencies": {
-    "@chainlink/cre-sdk": "^1.0.9"
+    "@chainlink/cre-sdk": "^1.25.0"
   },
   "devDependencies": {
     "@types/bun": "1.2.21"

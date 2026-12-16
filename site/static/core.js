@@ -1,5 +1,6 @@
 import { ADMIN_ROLE, CONTROL_OWNER, CRE_AUTHOR, DAO_AGENT, L1, LANES, LOL, SYNC_ROLE, TRIGGER_SYNC_SEL } from './config.js';
 import { bal, call, decAddr, decBool, decU, pad, rpcBatch, SEL } from './rpc.js';
+import { automationPath, cycleFailures, gateChecks, registrationChecks, syncState } from './sync-status.js';
 import { syncVolumeStatus, syncVolumeValue } from './sync-volume.js';
 import { ago, alink, chip, esc, fmtEth, holder, ICO, laneWho, legendHtml, netName, setOverviewStatus, setTabStatus, short, viewRefresh, worst } from './ui.js';
 
@@ -36,6 +37,9 @@ export async function laneData(L) {
     call(L.weth, SEL.balanceOf + pad(L.pool)),                           // 19
     call(L.wsteth, SEL.balanceOf + pad(L.pool)),                         // 20
     bal(L.syncTrigger),                                                  // 21
+    // What triggerSync() costs when CREReceiver calls it directly, with no forwarder and no gas cap in
+    // the way. Reverts (→ null) whenever nothing is due; read only to put a number next to a failed report.
+    { method: 'eth_estimateGas', params: [{ from: L.creReceiver, to: L.syncTrigger, data: TRIGGER_SYNC_SEL }] }, // 22
   ];
   const r = await rpcBatch(L.rpc, q);
   return {
@@ -48,7 +52,7 @@ export async function laneData(L) {
     maxFees: decU(r[11]), shouldSync: decU(r[12]), canSync: decBool(r[13]),
     creOwner: decAddr(r[14]), creForwarderActual: decAddr(r[15]), creAuthor: decAddr(r[16]),
     callAllowed: decBool(r[17]), poolOwner: decAddr(r[18]),
-    poolWeth: decU(r[19]), poolWsteth: decU(r[20]), float: decU(r[21]),
+    poolWeth: decU(r[19]), poolWsteth: decU(r[20]), float: decU(r[21]), syncGas: decU(r[22]),
   };
 }
 
@@ -98,22 +102,27 @@ function laneGroups(L, d) {
 }
 const laneChecks = (L, d) => laneGroups(L, d).flatMap(g => g.checks);
 
-// Why canSync() is false — same gates the contract checks, named from data we already read.
-function canSyncCause(d) {
-  if (d.triggerHasRole === false) return 'SYNC_ROLE lost';
-  if (d.float != null && d.maxFees != null && d.float < d.maxFees) return 'float below maxFees';
-  if (d.triggerHasRole == null || d.float == null || d.maxFees == null) return 'gate unreadable';
-  return 'pool paused'; // the only remaining canSync gate
+// The automation facts the Sync Matrix needs, handed over by the Automation tab's reads: the L1 registry
+// (is the workflow ACTIVE), each lane's forwarder log (did delivered reports revert), and how long the
+// workflow's schedule lets a lane sit due. The L2 half of the path comes from this module's own lane
+// read, so a lane switched off on L2 shows as paused on first paint, before any of these has loaded.
+// Until they load they are unread — never assumed fine.
+let autoFacts = { regs: null, attempts: {}, graceS: null };
+let lastCore = null, lastStates = '';
+function laneStates(lanes) {
+  const reg = registrationChecks(autoFacts.regs);
+  return lanes.map(l => l.error ? null : syncState(l.d, {
+    path: automationPath(reg, gateChecks(l.L, l.d, autoFacts.regs)),
+    fails: cycleFailures(autoFacts.attempts[l.L.name], l.d),
+    graceS: autoFacts.graceS,
+  }));
 }
-
-function syncState(d) {
-  if (d.shouldSync == null || d.canSync == null) return ['crit', 'UNREADABLE', 'probe failed'];
-  if (d.shouldSync > 0n && !d.canSync) return ['crit', 'BLOCKED', fmtEth(d.shouldSync, 2) + ' WETH due — ' + canSyncCause(d)];
-  if (d.shouldSync > 0n) return ['warn', 'DUE', fmtEth(d.shouldSync, 2) + ' WETH, awaiting DON'];
-  if (!d.canSync) return ['warn', 'IMPAIRED', canSyncCause(d)];
-  if (d.delay != null && d.lastExec != null && BigInt(Math.floor(Date.now() / 1000)) < d.lastExec + d.delay)
-    return ['ok', 'COOLDOWN', 'delay window active'];
-  return ['ok', 'IDLE', 'pool below min amount'];
+// What a chip shows, without its hover text: the hover text carries "… ago" and would differ every minute.
+const statesKey = sync => JSON.stringify(sync.map(s => s && [s.level, s.label, s.note]));
+export function setAutomationFacts(facts) {
+  autoFacts = facts;
+  // Redraw only when what a chip shows has moved: the Automation tab republishes several times a cycle.
+  if (lastCore && statesKey(laneStates(lastCore.lanes)) !== lastStates) render(lastCore.l1, lastCore.lanes);
 }
 
 function floatState(d) {
@@ -145,9 +154,12 @@ function l1BalanceChecks(d) {
 }
 
 function render(l1, lanes) {
-  const laneOverviewLevels = lanes.map(l => l.error
+  const sync = laneStates(lanes);
+  lastCore = { l1, lanes };
+  lastStates = statesKey(sync);
+  const laneOverviewLevels = lanes.map((l, i) => l.error
     ? 'crit'
-    : worst([syncState(l.d)[0], floatState(l.d).level]));
+    : worst([sync[i].level, floatState(l.d).level]));
 
   const overviewLevel = worst([
     l1.error ? 'crit' : worst([...l1BalanceChecks(l1.d), ...l1AccessChecks(l1.d)].map(c => c.level)),
@@ -164,7 +176,10 @@ function render(l1, lanes) {
   // hero numbers
   const live = lanes.filter(l => !l.error);
   const crits = laneOverviewLevels.filter(level => level === 'crit').length;
-  const warns = laneOverviewLevels.filter(level => level === 'warn').length;
+  // A paused lane is named as paused, not folded into a bare warn count: "1 warn" and "automation is
+  // switched off on every lane" are not the same message.
+  const paused = sync.filter((s, i) => s?.label === 'AUTOMATION PAUSED' && laneOverviewLevels[i] === 'warn').length;
+  const warns = laneOverviewLevels.filter(level => level === 'warn').length - paused;
   const healthy = LANES.length - crits;
   const totalWeth = live.reduce((s, l) => s + (l.d.poolWeth ?? 0n), 0n);
   const synced = syncVolumeStatus();
@@ -178,7 +193,7 @@ function render(l1, lanes) {
     <div class="stat">
       <div class="k">Lanes healthy</div>
       <div class="v serif">${healthy}<span style="color:var(--muted)">/${LANES.length}</span></div>
-      <div class="s">${crits ? crits + ' critical' : 'no critical lanes'}${warns ? ' · ' + warns + ' warn' : ''}</div>
+      <div class="s">${crits ? crits + ' critical' : 'no critical lanes'}${paused ? ' · ' + paused + ' paused' : ''}${warns ? ' · ' + warns + ' warn' : ''}</div>
     </div>
     <div class="stat tinted">
       <div class="k">Pool WETH</div>
@@ -194,12 +209,12 @@ function render(l1, lanes) {
 
   // sync matrix
   const num = (m, s) => `<span class="num"><div class="m">${m}</div><div class="s">${s}</div></span>`;
-  const syncRows = lanes.map(l => {
+  const syncRows = lanes.map((l, i) => {
     if (l.error) return `<tr><td>${laneWho(l.L)}</td><td colspan="4"><span class="chip crit"><div class="m">✕ RPC error</div><div class="s">${esc(l.error)}</div></span></td></tr>`;
-    const d = l.d, [slv, sm, ss] = syncState(d), f = floatState(d);
+    const d = l.d, s = sync[i], f = floatState(d);
     return `<tr>
       <td>${laneWho(l.L)}</td>
-      <td>${chip(slv, sm, slv === 'ok' ? 'last sync ' + ago(d.lastExec) : ss)}</td>
+      <td>${chip(s.level, s.label, s.level === 'ok' ? 'last sync ' + ago(d.lastExec) : s.note, s.title ?? s.note)}</td>
       <td>${num(fmtEth(d.poolWeth, 2) + ' WETH', d.minAmount != null ? `min ${fmtEth(d.minAmount, 0)} · max ${fmtEth(d.maxAmount, 0)}` : '—')}</td>
       <td>${num(fmtEth(d.poolWsteth, 2) + ' wstETH', 'fastStake liquidity')}</td>
       <td>${chip(f.level, f.x != null ? f.x.toFixed(2) + '× maxFees' : '—', fmtEth(d.float) + ' ETH on trigger')}</td>

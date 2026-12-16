@@ -64,7 +64,7 @@ export async function rpcFetch(url, init) {
   url = String(url);
   const origin = new URL(url).origin;
   // Explorers and the chains' own public RPCs rate-limit per IP; custom endpoints run unpaced.
-  const paced = [L1, ...LANES].some(L => [L.bs, L.logsRpc, L.automationRpc, L.receiptsRpc, L.activityRpc]
+  const paced = [L1, ...LANES].some(L => [L.bs, L.logsRpc, L.automationRpc, L.receiptsRpc, L.activityRpc, L.attempts?.rpc]
     .some(u => u && new URL(u).origin === origin)) || origin === 'https://base.gateway.tenderly.co';
   const request = async () => {
     let res;
@@ -90,15 +90,15 @@ export async function rpcFetch(url, init) {
 // against the default endpoints and the ceiling stays below every cap seen in the wild.
 const RPC_BATCH_MAX = 10;
 
-async function rpcBatchChunk(url, calls, idBase, attempt = 0) {
+async function rpcBatchChunk(url, calls, idBase, signal, attempt = 0) {
   const body = calls.map((c, i) => ({ jsonrpc: '2.0', id: idBase + i, ...c }));
-  const res = await rpcFetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const res = await rpcFetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const out = await res.json();
   const limited = (Array.isArray(out) ? out : [out]).some(r => /rate limit|too many requests|requests per second/i.test(r?.error?.message ?? ''));
   if (limited && attempt < 2) {
     await wait(1000 * 2 ** attempt);
-    return rpcBatchChunk(url, calls, idBase, attempt + 1);
+    return rpcBatchChunk(url, calls, idBase, signal, attempt + 1);
   }
   // A batch request answered with a single object is a whole-batch rejection (rate limit, batch-size
   // cap, auth). Report what it said — never let it fall through as a shape error.
@@ -111,25 +111,27 @@ async function rpcBatchChunk(url, calls, idBase, attempt = 0) {
   });
 }
 
-export async function rpcBatch(url, calls) {
+// `signal` (optional, here and below) lets a caller put a deadline on a read: fetch has none of its own,
+// and a request that never answers would otherwise hold its origin's paced queue for good.
+export async function rpcBatch(url, calls, signal) {
   const chunks = [];
   for (let i = 0; i < calls.length; i += RPC_BATCH_MAX) chunks.push(i);
   const parts = await Promise.all(chunks.map(i =>
-    rpcBatchChunk(url, calls.slice(i, i + RPC_BATCH_MAX), i)));
+    rpcBatchChunk(url, calls.slice(i, i + RPC_BATCH_MAX), i, signal)));
   return parts.flat();
 }
 
-export async function rpcBatchChunks(url, calls, size = 5) {
+export async function rpcBatchChunks(url, calls, size = 5, signal) {
   const results = [];
-  for (let i = 0; i < calls.length; i += size) results.push(...await rpcBatch(url, calls.slice(i, i + size)));
+  for (let i = 0; i < calls.length; i += size) results.push(...await rpcBatch(url, calls.slice(i, i + size), signal));
   return results;
 }
 
 // Normalize block quantities before joining, so numeric and mixed-case hex values share a lookup.
-export async function rpcBlockTimestamps(url, blockNumbers) {
+export async function rpcBlockTimestamps(url, blockNumbers, signal) {
   const numbers = [...new Set(blockNumbers.map(n => Number(BigInt(n))))];
   const blocks = await rpcBatchChunks(url, numbers.map(n =>
-    ({ method: 'eth_getBlockByNumber', params: ['0x' + n.toString(16), false] })));
+    ({ method: 'eth_getBlockByNumber', params: ['0x' + n.toString(16), false] })), 5, signal);
   return new Map(numbers.map((n, i) => {
     const timestamp = blocks[i]?.timestamp;
     if (timestamp == null || !/^(0x[0-9a-f]+|\d+)$/i.test(String(timestamp)))
@@ -140,9 +142,9 @@ export async function rpcBlockTimestamps(url, blockNumbers) {
   }));
 }
 
-export async function rpcRequest(url, method, params) {
+export async function rpcRequest(url, method, params, signal) {
   const res = await rpcFetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const out = await res.json();
   if (out.error || out.result == null) throw new Error(out.error?.message || 'invalid RPC response');
@@ -151,13 +153,30 @@ export async function rpcRequest(url, method, params) {
 
 // Persist older blocks; reread the reorg window through the live tip for event views.
 export const RPC_CONFIRMATIONS = 1800;
-export const rpcBlockNumber = async L => Number(BigInt(await rpcRequest(L.logsRpc ?? L.rpc, 'eth_blockNumber', [])));
+export const rpcBlockNumber = async L => Number(BigInt(await rpcRequest(L.logsRpc ?? L.rpc, 'eth_blockNumber', [], L.signal)));
 // Cumulative totals advance only behind the reorg window.
 export async function rpcSafeBlock(L) {
   return Math.max(0, await rpcBlockNumber(L) - RPC_CONFIRMATIONS);
 }
 
 const logRangeCache = new Map();
+const LOG_CACHE = 'dsw.logs.v1:';
+
+// A cached page is only ever read again by a call that asks for exactly its bounds. Every other page
+// stored for the same (chain, endpoint, address, topics) is one a moving window or an advancing cursor
+// has left behind — dropped here, because nothing else ever would: the keys used to pile up until the
+// quota was full, after which no page could be cached at all.
+function dropStaleLogPages(prefix, keep) {
+  for (const key of logRangeCache.keys()) if (key.startsWith(prefix) && !keep.has(key)) logRangeCache.delete(key);
+  try {
+    const stale = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(prefix) && !keep.has(key)) stale.push(key);
+    }
+    stale.forEach(key => localStorage.removeItem(key));
+  } catch {}
+}
 
 export async function rpcHistoryLogs(L, address, topics, fromBlock, toBlock) {
   const url = L.logsRpc;
@@ -166,9 +185,12 @@ export async function rpcHistoryLogs(L, address, topics, fromBlock, toBlock) {
   const ranges = [];
   for (let first = fromBlock; first <= toBlock; first += blockRange)
     ranges.push([first, Math.min(first + blockRange - 1, toBlock)]);
+  const pageKey = (first, last) => LOG_CACHE + JSON.stringify([L.chainId, url, address, topics, first, last]);
+  dropStaleLogPages(LOG_CACHE + JSON.stringify([L.chainId, url, address, topics]).slice(0, -1) + ',',
+    new Set(ranges.map(([first, last]) => pageKey(first, last))));
   for (let i = 0; i < ranges.length; i += 4) {
     const pages = ranges.slice(i, i + 4).map(([first, last]) => {
-      const key = 'dsw.logs.v1:' + JSON.stringify([L.chainId, url, address, topics, first, last]);
+      const key = pageKey(first, last);
       // Cache only ranges behind the reorg window; read the live tail every time.
       const stable = last <= toBlock - RPC_CONFIRMATIONS;
       let logs;
@@ -184,7 +206,7 @@ export async function rpcHistoryLogs(L, address, topics, fromBlock, toBlock) {
     const missing = pages.filter(page => !page.logs);
     const fetched = await rpcBatch(url, missing.map(page => ({ method: 'eth_getLogs', params: [{
       fromBlock: '0x' + page.first.toString(16), toBlock: '0x' + page.last.toString(16), address, topics,
-    }] })));
+    }] })), L.signal);
     missing.forEach((page, j) => {
       if (!Array.isArray(fetched[j])) throw new Error('invalid logs response');
       page.logs = fetched[j];

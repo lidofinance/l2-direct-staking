@@ -106,9 +106,10 @@ commands via `just cre …`, which executes them from the `project.yaml` directo
 
 One canonical name per fact: secrets (one key per actor) in the gitignored root `.env`, lane facts and
 RPC bindings in the committed `.env.<network>`, machine-level `RPC_<CHAIN>_REMOTE` in your shell. Every
-tool-specific spelling — `CRE_ETH_PRIVATE_KEY`, `CRE_WORKFLOW_OWNER`, `L2_<NET>_RPC_URL` — is derived
-at call time by [`script/shared/cre-env.sh`](../script/shared/cre-env.sh); writing one by hand
-reintroduces a copy that rots on the next key rotation. **`just env-doctor`** prints everything that
+tool-specific spelling — `L2_<NET>_RPC_URL`, and `CRE_ETH_PRIVATE_KEY` / `CRE_WORKFLOW_OWNER` for the
+opt-in keyed mode — is derived at call time by [`script/shared/cre-env.sh`](../script/shared/cre-env.sh);
+writing one by hand reintroduces a copy that rots on the next key rotation. The CRE recipes run keyless
+by default: the workflow is Safe-owned and no private key reaches the CLI. **`just env-doctor`** prints everything that
 resolves (secrets as set/unset only) and cross-checks signing key → address → `.inputs.yaml` anchor →
 on-chain pin. Tiers and the full variable list: [RUNBOOK §Env model](../RUNBOOK.md).
 

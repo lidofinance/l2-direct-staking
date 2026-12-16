@@ -1,5 +1,5 @@
 import { activityProgress, refreshActivity, renderActivity, setActivityTabActive, updateActivityUpd } from './activity.js';
-import { refreshAutomationLogs, refreshAutomationState } from './automation.js';
+import { refreshAutomationAttempts, refreshAutomationLogs, refreshAutomationState } from './automation.js';
 import { cdFiles, cdTakeFile, decodeCalldataInput, refreshCalldata, renderArtifactChecks } from './calldata.js';
 import { LANES } from './config.js';
 import { refreshOverviewAccess } from './core.js';
@@ -32,6 +32,10 @@ async function refreshAll() {
       refreshAutomationLogs(),
     ]);
   })();
+  // Not awaited with the rest: the forwarder is the busiest contract this page reads, and its log is the
+  // slowest read. It draws when it lands (lanes say "attempts unread" until then) instead of holding
+  // the next refresh of every tab behind it. Never rejects; an overlapping call joins the one in flight.
+  refreshAutomationAttempts();
   updateActivityUpd();
   try {
     await refreshAllPromise;
@@ -50,7 +54,7 @@ async function refreshView(view) {
     if (view === 'activity') await refreshActivity();
     else if (refreshAllPromise) await refreshAllPromise;
     else if (view === 'shuttle') await refreshShuttles();
-    else if (view === 'automation') await Promise.all([refreshAutomationState().then(refreshCalldata), refreshAutomationLogs()]);
+    else if (view === 'automation') await Promise.all([refreshAutomationState().then(refreshCalldata), refreshAutomationLogs(), refreshAutomationAttempts()]);
     else if (view === 'main') await Promise.all([refreshOverviewAccess(), refreshSyncVolume()]);
     else await refreshOverviewAccess();
   } finally {
@@ -81,7 +85,7 @@ document.addEventListener('click', event => {
   // Buttons inside re-rendered markup; module functions are out of reach of inline handlers.
   const action = event.target.closest('[data-action]');
   if (action?.dataset.action === 'activity-retry') { action.disabled = true; refreshActivity(); }
-  if (action?.dataset.action === 'automation-retry') { action.disabled = true; refreshAutomationLogs(); }
+  if (action?.dataset.action === 'automation-retry') { action.disabled = true; refreshAutomationLogs(); refreshAutomationAttempts(); }
 });
 selectTab(location.hash.slice(1));
 
@@ -93,7 +97,7 @@ document.getElementById('cd-clear').onclick = () => {
   document.getElementById('cd-in').value = '';
   decodeCalldataInput();
 };
-[['source', 'cd-f-src'], ['config', 'cd-f-cfg']].forEach(([key, id]) =>
+[['source', 'cd-f-src'], ['config', 'cd-f-cfg'], ['lock', 'cd-f-lock']].forEach(([key, id]) =>
   document.getElementById(id).addEventListener('change', e => cdTakeFile(key, e.target.files?.[0])));
 // Pasting the source is the same check by another route — for a reviewer reading a diff in a browser
 // rather than holding the file. Byte-exact or it will not match, which is the point.

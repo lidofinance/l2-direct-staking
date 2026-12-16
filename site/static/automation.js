@@ -1,10 +1,11 @@
-import { AUTO_OWNER, AUTO_SAFE, COMMON_DEPLOYED, CRE_CONFIG_JSON, CRE_CONFIG_SHA256, CRE_DEPLOYED_SOURCE_SHA256, CRE_WORKFLOW_NAME, DON_FAMILY, LANES, RPC_DEFAULTS, SYNC_TOPIC, TRIGGER_SYNC_SEL } from './config.js';
-import { laneData } from './core.js';
+import { AUTO_OWNER, AUTO_SAFE, COMMON_DEPLOYED, CRE_CONFIG_JSON, CRE_CONFIG_SHA256, CRE_DEPLOYED_CONFIG_SHA256, CRE_DEPLOYED_SOURCE_SHA256, CRE_LOCK_SHA256, CRE_WORKFLOW_NAME, DON_FAMILY, LANES, REPORT_PROCESSED_TOPIC, RPC_DEFAULTS, SYNC_TOPIC, TRIGGER_SYNC_SEL } from './config.js';
+import { laneData, setAutomationFacts } from './core.js';
 import { creConfigSha, findConsolidated, paramsAgreement, parseAttributes, registryData, regsUsable, WF } from './registry.js';
-import { decBool, decU, rpcBatch, rpcBatchChunks, rpcBlockNumber, rpcFetch, rpcHistoryLogs } from './rpc.js';
+import { decBool, decU, pad, RPC_CONFIRMATIONS, rpcBatch, rpcBatchChunks, rpcBlockNumber, rpcBlockTimestamps, rpcFetch, rpcHistoryLogs } from './rpc.js';
+import { automationPath, cycleFailures, dueFor, dueVerdict, gateChecks, pathDetail, registrationChecks } from './sync-status.js';
 import { SHA256_OK } from './sha256.js';
 import { syncAmount } from './sync-volume.js';
-import { ago, chip, esc, fmtEth, holder, laneWho, legendHtml, netLogo, setTabStatus, short, viewRefresh, who, worst } from './ui.js';
+import { ago, chip, eqa, esc, fmtEth, holder, laneWho, legendHtml, netLogo, plural, setTabStatus, short, viewRefresh, who, worst } from './ui.js';
 
 // ── CRE control plane events (CREReceiver lifecycle) ─────────────────────────
 // Matched on topics[0], NOT on Blockscout's `decoded` field: the Linea explorer returns
@@ -90,7 +91,9 @@ export async function automationLogs(L) {
     const rpcLane = { ...L, logsRpc: customRpc ? L.rpc : L.automationRpc,
       logsBlockRange: L.automationBlockRange };
     const head = await rpcBlockNumber(rpcLane);
-    const fromBlock = Math.max(0, head - L.automationTailBlocks + 1);
+    // Range-aligned start: a window that slid with the head gave every page new bounds on every refresh,
+    // so no cached page was ever read again and each one was stored under a new key.
+    const fromBlock = Math.max(0, Math.floor((head - L.automationTailBlocks + 1) / L.automationBlockRange) * L.automationBlockRange);
     const [history, tail] = await Promise.all([
       blockscoutAutomationLogs(L),
       rpcHistoryLogs(rpcLane, L.creReceiver, [], fromBlock, head),
@@ -135,6 +138,53 @@ export async function automationLogs(L) {
   return rows.sort(newestLaneEventFirst);
 }
 
+// ── Report attempts (the forwarder's own log) ────────────────────────────────
+// CREReceiver emits CallExecuted only when a report's call went through, so its history can show that a
+// sync happened and never that one was tried and reverted. The forwarder records both: one
+// ReportProcessed per routed report, filtered here to this lane's receiver, `result` = did the receiver
+// call succeed. Returns rows newest first, or throws — a log this page could not read or could not
+// parse is "unread", and no row is ever dropped quietly: a skipped row is a failure that never shows.
+const RECEIVER_TOPIC = L => '0x' + pad(L.creReceiver);
+function parseAttempt(log, L) {
+  const topics = (log.topics ?? []).map(t => String(t).toLowerCase());
+  const tx = log.transactionHash, data = String(log.data ?? '');
+  // The endpoint was ASKED for this topic and receiver; whether it complied is checked, not assumed.
+  // The log index is required too: rows are told apart by it, and two reports in one transaction that
+  // both defaulted to 0 would merge into one — a dropped row by another route.
+  if (topics[0] !== REPORT_PROCESSED_TOPIC || topics[1] !== RECEIVER_TOPIC(L) || !HASH.test(tx ?? '') ||
+      !/^0x0{63}[01]$/.test(data) || log.blockNumber == null || log.logIndex == null)
+    throw new Error('unrecognised report log');
+  const ts = log.blockTimestamp == null ? null : Number(BigInt(log.blockTimestamp));
+  return { ok: data.endsWith('1'), tx: tx.toLowerCase(), block: Number(BigInt(log.blockNumber)),
+    logIndex: Number(BigInt(log.logIndex)), ts: ts > 0 ? ts : null };
+}
+// A block's timestamp does not change once the block is behind the reorg window, so it is asked for once.
+const attemptStamps = new Map();
+export async function reportAttempts(L, signal) {
+  const { rpc, range, tail } = L.attempts;
+  const rpcLane = { ...L, logsRpc: L.rpc !== RPC_DEFAULTS[L.name] ? L.rpc : rpc, logsBlockRange: range, signal };
+  const head = await rpcBlockNumber(rpcLane);
+  // Range-aligned start, so every page but the newest has fixed bounds and is served from the log cache:
+  // one live request a refresh instead of re-reading the whole tail.
+  const fromBlock = Math.max(0, Math.floor((head - tail) / range) * range);
+  const logs = await rpcHistoryLogs(rpcLane, L.creForwarder, [REPORT_PROCESSED_TOPIC, RECEIVER_TOPIC(L)], fromBlock, head);
+  const rows = [...new Map(logs.map(log => parseAttempt(log, L)).map(a => [`${a.tx}:${a.logIndex}`, a])).values()];
+  // The verdict compares a failure's time with the moment the lane became due, so an undated row cannot
+  // be placed — backfill it, and let a failed backfill fail the read rather than guess. The endpoint
+  // that returned the log is the one asked for its block: another one may not have that block yet.
+  const stampKey = a => `${L.chainId}:${a.block}`;
+  rows.forEach(a => { a.ts ??= attemptStamps.get(stampKey(a)) ?? null; });
+  const undated = rows.filter(a => a.ts == null);
+  if (undated.length) {
+    const stamps = await rpcBlockTimestamps(rpcLane.logsRpc, undated.map(a => a.block), signal);
+    undated.forEach(a => {
+      a.ts = stamps.get(a.block);
+      if (a.block <= head - RPC_CONFIRMATIONS) attemptStamps.set(stampKey(a), a.ts);
+    });
+  }
+  return rows.sort((a, b) => b.block - a.block || b.logIndex - a.logIndex);
+}
+
 // ── Automation ───────────────────────────────────────────────────────────────
 // Three planes, three verdicts, deliberately never merged into one light: the registry read ACTIVE
 // throughout the 2026-08-13 → 08-16 window in which the author gate rejected every report. A lane is
@@ -164,7 +214,12 @@ function dueGraceSeconds(lanes) {
 // carried an amount (any event but a sync) is left exactly as it is.
 const sanitizeWei = e => !('wei' in e) || e.wei === null || (typeof e.wei === 'string' && /^\d+$/.test(e.wei))
   ? e : { ...e, wei: undefined, amtUnread: true };
-export const automation = { regs: null, regError: null, lanes: null, logs: readAutomationCache(), logErrors: [] };
+// `attempts` is rebuilt from the forwarder log on every load and never restored from storage: it carries
+// a verdict about the sync that is due right now, and a stored list would let last week's failures — or
+// last week's absence of them — speak for today. (Mined log pages behind the reorg window are cached by
+// the log reader; those do not change.)
+export const automation = { regs: null, regError: null, lanes: null, logs: readAutomationCache(), logErrors: [],
+  attempts: {}, attemptErrors: [] };
 // The registered record's attestation, published by renderAutomation for the artifact checker.
 export let regAttest = null;
 
@@ -184,95 +239,61 @@ function saveAutomationCache() {
   try { localStorage.setItem(AUTOMATION_CACHE_KEY, JSON.stringify(automation.logs)); } catch {}
 }
 
-// Which registration governs THIS lane: the one consolidated record, which stands for all four. The
-// superseded per-lane records are deliberately NOT consulted — a lane is reported against the layout
-// that is meant to drive it, and a retired record standing in for it would read as a working lane.
-const laneWorkflow = regs => findConsolidated(regs);
-
-const acctFor = (regs, addr) => (regs ?? []).find(a => addr && a.owner.toLowerCase() === addr.toLowerCase()) ?? null;
 const execEvents = name => (automation.logs[name] ?? []).filter(e => e.topic === EXEC_TOPIC);
 
-// The six conjuncts of the author gate. Each is one atomic claim; the composite is their conjunction,
-// governed by the weakest link — never an average, never the best of them.
-function gateChecks(L, d, regs) {
-  const eq = (a, b) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
-  const read = regsUsable(regs);
-  const author = d.creAuthor;
-  const wf = laneWorkflow(regs);
-  const linked = acctFor(regs, author)?.linked;
-  const cell = (key, sub, chain, verdict, a) => ({ key, sub, chain, ...verdict, a: a ? a.toLowerCase() : null });
-  return [
-    cell('owner link-registered', 'isOwnerLinked(author)', 'L1',
-      linked == null ? { level: 'warn', value: 'unread' }
-        : linked ? { level: 'ok', value: 'linked' } : { level: 'crit', value: 'NOT linked' }, author),
-    cell('registry owner = author', 'workflow.owner ↔ getExpectedAuthor()', 'L1↔L2',
-      !read ? { level: 'warn', value: 'unread' }
-        : !wf ? { level: 'crit', value: 'no workflow' }
-        : eq(wf.t[WF.owner], author) ? { level: 'ok', value: holder(author) }
-        : { level: 'crit', value: holder(wf.t[WF.owner]) }, wf ? wf.t[WF.owner] : null),
-    cell('forwarder accepted', 'CREReceiver.getForwarder()', 'L2',
-      eq(d.creForwarderActual, L.creForwarder) ? { level: 'ok', value: holder(L.creForwarder, 'CRE Forwarder') }
-        : { level: 'crit', value: holder(d.creForwarderActual) }, d.creForwarderActual),
-    cell('triggerSync allow-listed', 'isCallAllowed()', 'L2',
-      d.callAllowed ? { level: 'ok', value: 'allowed' } : { level: 'crit', value: 'blocked' }, null),
-    cell('trigger accepts receiver', 'SyncTrigger.getForwarder()', 'L2',
-      eq(d.stForwarder, L.creReceiver) ? { level: 'ok', value: holder(L.creReceiver, 'CREReceiver') }
-        : { level: 'crit', value: holder(d.stForwarder) }, d.stForwarder),
-    cell('SYNC_ROLE held', 'CustomSender.hasRole()', 'L2',
-      d.triggerHasRole ? { level: 'ok', value: 'held' } : { level: 'crit', value: 'revoked' }, L.syncTrigger),
-  ];
-}
-
-// Registration is a RECORD. It warrants "the DON should run this" and nothing about acceptance or delivery.
-function registrationChecks(L, regs) {
-  if (!regsUsable(regs)) return { level: 'warn', rows: null, unread: true };
-  const wf = laneWorkflow(regs);
-  if (!wf) return { level: 'crit', rows: null, unread: false };
-  const t = wf.t;
-  const status = t[WF.status] === 0n ? { level: 'ok', value: 'ACTIVE' }
-    : { level: 'crit', value: t[WF.status] === 1n ? 'PAUSED' : `status ${t[WF.status]}` };
-  const don = t[WF.donFamily] === DON_FAMILY ? { level: 'ok', value: t[WF.donFamily] }
-    : { level: 'crit', value: esc(t[WF.donFamily]) || '—' };
-  // The tag is what `cre workflow deploy` registered; a tag that stops matching the name means the
-  // registration no longer describes the lane it is named for.
-  const tag = t[WF.tag] === t[WF.name] ? { level: 'ok', value: 'tag = name' }
-    : { level: 'crit', value: 'tag ≠ name', sub: esc(t[WF.tag]) || '(empty)' };
-  return { level: worst([status.level, don.level, tag.level]), rows: { t, status, don, tag } };
-}
-
-// Absence of a delivery is NOT failure: the workflow signs only when a sync is due. Only the
-// conjunction "due AND executable AND nothing landed" is a real stall.
+// The Delivery column. For a lane with WETH due it renders dueVerdict() — the classification the Sync
+// Matrix renders too — in this plane's terms: is the report path at fault. So the two tabs can word a
+// due lane differently and grade it differently, and cannot disagree about which case it is.
+//
+// Absence of a delivery is NOT failure: the workflow signs only when a sync is due, and then only a lane
+// that has been due for longer than the schedule allows is late. And absence is not the only way to
+// fail: a report can be delivered and revert. That leaves nothing in CREReceiver's history — it is read
+// from the forwarder's log, and it is its own verdict, FAILED, never folded into "undelivered": the DON
+// did its part. For the same reason a late lane is called UNDELIVERED only when that log was read and
+// holds no report; with the log unread it is OVERDUE, which is all that was observed.
 //
 // The idle state is named IDLE, never "delivering". A lane whose last report is weeks old is not
 // delivering anything — it has nothing to deliver, which is a different claim, and collapsing the two
 // would smuggle liveness back in through a label after the card structure took it out.
-function deliveryState(L, d, graceS) {
+export function deliveryState(L, d, auto) {
+  // CREReceiver's history says what was accepted and when. No verdict about a DUE lane rests on it: a
+  // lane that is still due has had no successful sync since it became due, whatever the history shows.
+  const loaded = Array.isArray(automation.logs[L.name]);
   const execs = execEvents(L.name);
-  const last = execs.length ? execs[0].ts : null;
-  const now = Math.floor(Date.now() / 1000);
-  // Missing history is checked FIRST: with no logs there is no delivery evidence either way, and a
-  // "nothing landed" verdict read off an unfetched history is absence-of-evidence dressed as evidence.
-  if (!Array.isArray(automation.logs[L.name]))
-    return { level: 'warn', label: 'UNKNOWN', n: null, last: null, note: 'delivery history not loaded' };
+  const base = { n: loaded ? execs.length : null, last: execs.length ? execs[0].ts : null };
   if (d.shouldSync == null || d.canSync == null)
-    return { level: 'warn', label: 'UNKNOWN', n: execs.length, last, note: 'sync predicates unreadable' };
-  if (d.shouldSync > 0n && !d.canSync)
-    return { level: 'warn', label: 'DUE, BLOCKED', n: execs.length, last,
-      note: 'blocked on-chain, not by the DON — see Overview' };
-  // The grace window runs from the moment the lane BECAME due (lastExecution + delay), never from the
-  // last delivery: shouldSyncAmount() only goes non-zero once the 12h delay has elapsed, so measuring
-  // staleness against the last report would make every normal sync window fire this critical.
-  const dueSince = d.lastExec != null && d.delay != null ? Number(d.lastExec + d.delay) : null;
-  const overdue = dueSince != null && now - dueSince > graceS;
-  if (d.shouldSync > 0n && d.canSync && overdue)
-    return { level: 'crit', label: 'DUE, UNDELIVERED', n: execs.length, last,
-      note: `${fmtEth(d.shouldSync, 2)} WETH due for ${ago(dueSince).replace(' ago', '')} — past the ${
-        Math.round(graceS / 60)} min this cadence allows, no report` };
-  if (d.shouldSync > 0n)
-    return { level: 'ok', label: 'DUE', n: execs.length, last, note: 'awaiting the next DON tick' };
-  if (!execs.length)
-    return { level: 'warn', label: 'NEVER DELIVERED', n: 0, last, note: 'no accepted report' };
-  return { level: 'ok', label: 'IDLE', n: execs.length, last, note: 'nothing due' };
+    return { ...base, level: 'warn', label: 'UNKNOWN', note: 'sync predicates unreadable' };
+  if (d.shouldSync > 0n) {
+    const { kind, path, fails, dueSince, graceS } = dueVerdict(d, auto);
+    const amt = `${fmtEth(d.shouldSync, 2)} WETH`;
+    const late = () => `${amt} due for ${dueFor(dueSince)} — past the ${Math.round(graceS / 60)} min this cadence allows`;
+    switch (kind) {
+      case 'refused': return { ...base, kind, level: 'warn', label: 'DUE, BLOCKED',
+        note: 'blocked on-chain, not by the DON — see Overview' };
+      case 'failed': return { ...base, kind, level: 'crit', label: 'FAILED', fails,
+        note: `${plural(fails.n, 'report')} reverted`,
+        title: `${amt} due. ${plural(fails.n, 'report')} delivered for it since ${
+          new Date(fails.first.ts * 1000).toLocaleString()} reverted in the receiver call; none succeeded.` };
+      case 'paused': return { ...base, kind, level: 'warn', label: 'DUE, PAUSED', note: `${amt} held · no report expected`,
+        title: `${amt} due. No report is expected while ${pathDetail(path)}.` };
+      case 'blocked': return { ...base, kind, level: 'warn', label: 'DUE, BLOCKED', note: `no report can execute — ${path.broken[0]}`,
+        title: `${amt} due. No report can execute: ${pathDetail(path)}.` };
+      case 'undelivered': return { ...base, kind, level: 'crit', label: 'DUE, UNDELIVERED', note: `${late()}, no report`,
+        title: `${late()}, and the forwarder logged no report for this lane in that time.` };
+      case 'overdue': return { ...base, kind, level: 'crit', label: 'DUE, OVERDUE', note: `${late()} · report attempts unread`,
+        title: `${late()}. Whether a report was delivered and reverted is not known: the forwarder log was not read.` };
+      case 'path-unread': return { ...base, kind, level: 'warn', label: 'DUE', note: 'automation state unread',
+        title: `${amt} due. Whether a report is coming is not known — ${pathDetail(path)}.` };
+      case 'attempts-unread': return { ...base, kind, level: 'warn', label: 'DUE', note: 'report attempts unread',
+        title: `${amt} due and the path is open, but the forwarder log was not read: a reverted report would not show.` };
+      default: return { ...base, kind, level: 'ok', label: 'DUE', note: 'awaiting the next DON tick' };
+    }
+  }
+  // Nothing due. What is left to say comes from the history, and with no history it is not said:
+  // absence read off an unfetched history is absence-of-evidence dressed as evidence.
+  if (!loaded) return { ...base, level: 'warn', label: 'UNKNOWN', note: 'delivery history not loaded' };
+  if (!execs.length) return { ...base, level: 'warn', label: 'NEVER DELIVERED', note: 'no accepted report' };
+  return { ...base, level: 'ok', label: 'IDLE', note: 'nothing due' };
 }
 
 // One event's human reading, from indexed topics only — Linea's explorer decodes nothing for us.
@@ -311,8 +332,6 @@ export function recentAutomationEvents(logs) {
 }
 
 function renderAutomation() {
-  const lanes = automation.lanes;
-  if (!lanes) return; // the log fetch alone cannot draw the planes; first paint comes from refresh()
   const regs = automation.regs;
 
   // Resolved before anything renders, because the delivery verdict depends on it: the chain's published
@@ -331,21 +350,34 @@ function renderAutomation() {
   const paramsFromChain = paramsOrigin === 'chain';
   const graceS = dueGraceSeconds(paramsSrc?.lanes);
 
-  const perLane = lanes.map(l => l.error ? null : ({
-    L: l.L, d: l.d,
-    reg: registrationChecks(l.L, regs),
-    gate: gateChecks(l.L, l.d, regs),
-    del: deliveryState(l.L, l.d, graceS),
-  }));
+  // Published before this tab draws, and even when it cannot draw yet: the Sync Matrix reads the same
+  // facts. A copy of the attempts, so what the Overview drew from cannot change under it.
+  setAutomationFacts({ regs, attempts: { ...automation.attempts }, graceS });
+  const lanes = automation.lanes;
+  if (!lanes) return; // the log fetch alone cannot draw the planes; first paint comes from refresh()
+
+  // One record governs every lane, so its checks are made once, not once per lane.
+  const reg = registrationChecks(regs);
+  const perLane = lanes.map(l => {
+    if (l.error) return null;
+    const gate = gateChecks(l.L, l.d, regs);
+    const path = automationPath(reg, gate), fails = cycleFailures(automation.attempts[l.L.name], l.d);
+    return { L: l.L, d: l.d, reg, gate, path, del: deliveryState(l.L, l.d, { path, fails, graceS }) };
+  });
   const armed = perLane.filter(p => p && p.gate.every(c => c.level === 'ok'));
-  const active = perLane.filter(p => p && p.reg.rows && p.reg.rows.status.level === 'ok');
+  const active = perLane.filter(p => p && reg.rows?.status.level === 'ok');
   const lastDelivery = perLane.reduce((m, p) => Math.max(m, p?.del.last ?? 0), 0) || null;
   const regsRead = regsUsable(regs);
   // "unread" is not a count and "never" is not "not fetched" — each tile states which it is.
   const deliveryRead = LANES.every(L => Array.isArray(automation.logs[L.name])) && !automation.logErrors.length;
-  // Name the conjunct that actually blocks, rather than assuming the reason.
+  // Name what actually blocks, rather than assuming the reason.
   const gateBlocked = [...new Set(perLane.filter(Boolean)
-    .map(p => p.gate.find(c => c.level === 'crit')?.key).filter(Boolean))];
+    .map(p => p.gate.find(c => c.level === 'crit')?.fail).filter(Boolean))];
+  // A switched-off gate is its own answer: not armed, not broken, and not "unverified" either.
+  const gateOff = perLane.filter(p => p && p.gate.some(c => c.paused));
+  // Read off the record itself, not off the lanes: a lane whose L2 read failed still runs under it.
+  const wfPaused = !!reg.rows?.status.paused;
+  const failing = perLane.filter(p => p?.del.fails);
 
   // ── Card A2 — the parameters the registered workflow runs on ──
   // Source order is deliberate: whatever the RECORD publishes wins over this repo's copy, because the
@@ -358,9 +390,8 @@ function renderAutomation() {
     ? { level: 'warn', html: chip('warn', 'registry unread', 'L1 read failed — record state unknown'), count: true }
     : !cons
       ? { level: 'ok', html: chip('', 'not registered yet', `no workflow named ${esc(CRE_WORKFLOW_NAME)} under ${who(AUTO_SAFE)}`), count: false }
-      : { level: cons.t[WF.status] === 0n ? 'ok' : 'warn',
-          html: chip(cons.t[WF.status] === 0n ? 'ok' : 'warn',
-            cons.t[WF.status] === 0n ? 'ACTIVE' : cons.t[WF.status] === 1n ? 'PAUSED' : `status ${cons.t[WF.status]}`,
+      : { level: reg.rows.status.level,
+          html: chip(reg.rows.status.level, reg.rows.status.value,
             `${holder(cons.t[WF.owner])} · registered ${ago(Number(cons.t[WF.createdAt]))}`), count: true };
 
   // Row 2 — are the params observable on-chain at all, and do they match this page's copy? attributes is
@@ -375,6 +406,10 @@ function renderAutomation() {
       // says which of the two you are looking at.
       ? (attrs.a.config === creConfigSha
           ? { level: 'ok', html: chip('ok', 'matches repo', 'config.deploy.json'), count: true }
+          // The record still attests to the config it was registered with and this repo has moved on:
+          // an update that has not landed yet, not a record nobody can account for.
+          : attrs.a.config === CRE_DEPLOYED_CONFIG_SHA256
+            ? { level: 'warn', html: chip('warn', 'repo is ahead', 'the record attests to the previously registered config.deploy.json — update pending'), count: true }
           : { level: 'crit', html: chip('crit', 'does not match repo', `<span class="mono">${esc(String(attrs.a.config ?? '—').slice(0, 16))}…</span> ≠ <span class="mono">${creConfigSha.slice(0, 16)}…</span>`), count: true })
     : attrs.kind === 'config'
       ? (a => ({ level: a.level, html: chip(a.level, a.label, a.note + (a.level === 'ok' ? '' : ' — the table below shows the CHAIN\'s')), count: true }))(
@@ -400,11 +435,19 @@ function renderAutomation() {
             : `<span class="mono">${esc(String(attrs.a.source ?? '—').slice(0, 16))}…</span> ≠ <span class="mono">${CRE_DEPLOYED_SOURCE_SHA256.slice(0, 16)}…</span>`) };
       })();
 
+  // Row 3c — the dependency set compiled in beside main.ts. The source digest cannot tell two builds of
+  // the same main.ts apart; the lockfile digest can. A difference is a warning, not a fault: this
+  // repo's dependencies may simply have moved on since the registration.
+  const lockRow = !cons || attrs.kind !== 'attest' || attrs.a.lock == null
+    ? { level: 'ok', html: chip('', 'not attested', cons && attrs.kind === 'attest' ? 'a cre-attest/3 record names no lockfile' : 'no lockfile digest is published for this record'), count: false }
+    : attrs.a.lock === CRE_LOCK_SHA256
+      ? { level: 'ok', html: chip('ok', 'matches repo', 'bun.lock'), count: true }
+      : { level: 'warn', html: chip('warn', 'differs from repo', `<span class="mono">${esc(String(attrs.a.lock).slice(0, 16))}…</span> ≠ <span class="mono">${CRE_LOCK_SHA256.slice(0, 16)}…</span> — this repo’s bun.lock is not the one registered`), count: true };
+
   // Row 4 — the addresses the params point at. A config that is internally valid but aims at the wrong
   // receiver would still register, still run, and never deliver: worth its own row, not a footnote.
-  const addrOk = (a, b) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
   const tgtRow = !paramsSrc ? { level: 'crit', html: chip('crit', 'params unparseable', 'neither chain nor repo yielded a config'), count: true }
-    : addrOk(paramsSrc.receiverAddress, COMMON_DEPLOYED.creReceiver) && addrOk(paramsSrc.targetAddress, COMMON_DEPLOYED.syncTrigger)
+    : eqa(paramsSrc.receiverAddress, COMMON_DEPLOYED.creReceiver) && eqa(paramsSrc.targetAddress, COMMON_DEPLOYED.syncTrigger)
       ? { level: 'ok', html: chip('ok', 'addresses match', `${short(COMMON_DEPLOYED.creReceiver)} → ${short(COMMON_DEPLOYED.syncTrigger)}`), count: true }
       : { level: 'crit', html: chip('crit', 'addresses off-pin',
           `receiver <span class="mono">${esc(short(paramsSrc.receiverAddress))}</span> · target <span class="mono">${esc(short(paramsSrc.targetAddress))}</span>`), count: true };
@@ -412,7 +455,7 @@ function renderAutomation() {
   // Same renderer the calldata explainer uses, so a lane table cannot say one thing before signing and
   // another after: one implementation, one set of issues.
   const laneTab = laneTableHtml(paramsSrc?.lanes);
-  const paramsLevel = worst([recRow, pubRow, digRow, srcRow, tgtRow].filter(r => r.count).map(r => r.level)
+  const paramsLevel = worst([recRow, pubRow, digRow, srcRow, lockRow, tgtRow].filter(r => r.count).map(r => r.level)
     .concat(cons ? laneTab.issues.map(i => i.level) : []));
 
   const paramsCard = `<div class="card">
@@ -424,6 +467,7 @@ function renderAutomation() {
       <div class="params-check"><div class="params-check-label">Registration</div>${recRow.html}</div>
       <div class="params-check"><div class="params-check-label">Config</div>${pubRow.html}</div>
       <div class="params-check"><div class="params-check-label">Source</div>${srcRow.html}</div>
+      <div class="params-check"><div class="params-check-label">Dependencies</div>${lockRow.html}</div>
       <div class="params-check"><div class="params-check-label">Config hash</div>${digRow.html}</div>
       <div class="params-check"><div class="params-check-label">Contracts</div>${tgtRow.html}</div>
     </div>
@@ -442,9 +486,11 @@ function renderAutomation() {
     ...(automation.regError ? ['crit'] : []),
     ...lanes.filter(l => l.error).map(() => 'crit'),
     // An event-source outage means the delivery plane is unverified; a green tab must not be read off a
-    // cache that could not be refreshed.
-    ...(automation.logErrors.length ? ['warn'] : []),
-    ...perLane.filter(Boolean).flatMap(p => [p.reg.level, p.del.level, ...p.gate.map(c => c.level)]),
+    // cache that could not be refreshed. The same holds for the forwarder log: with it unread, "no report
+    // failed" is not something this tab can say.
+    ...(automation.logErrors.length || automation.attemptErrors.length ? ['warn'] : []),
+    ...(perLane.some(Boolean) ? [reg.level] : []),
+    ...perLane.filter(Boolean).flatMap(p => [p.del.level, ...p.gate.map(c => c.level)]),
   ]);
   setTabStatus('automation', level === 'ok' ? null : level);
 
@@ -461,45 +507,82 @@ function renderAutomation() {
       <div class="v serif">${regsRead ? `${active.length}<span style="color:var(--muted)">/${LANES.length}</span>`
         : '<span style="color:var(--muted)">?</span>'}</div>
       <div class="s">${!regsRead ? 'registry unread — count unknown'
+        : wfPaused ? 'workflow PAUSED — the DON is not running it'
         : `DON ${DON_FAMILY} · ${cons ? 'one record, four lanes' : 'no record governs a lane'}`}</div>
     </div>
     <div class="stat ${gateBlocked.length ? 'critical' : 'tinted'}">
       <div class="k">Author gate armed</div>
       <div class="v serif">${armed.length}<span style="color:var(--muted)">/${LANES.length}</span></div>
       <div class="s">${armed.length === LANES.length ? 'reports accepted'
-        : gateBlocked.length ? 'blocked at: ' + esc(gateBlocked.join(', '))
+        : gateBlocked.length ? 'blocked: ' + esc(gateBlocked.join(', '))
+        : gateOff.length ? `switched off on ${plural(gateOff.length, 'lane')} — triggerSync off the allow-list`
         : 'gate state unverified — see the lane table'}</div>
     </div>
-    <div class="stat tinted">
+    <div class="stat ${failing.length ? 'critical' : 'tinted'}">
       <div class="k">Last delivery</div>
       <div class="v serif">${deliveryRead
         ? (lastDelivery ? ago(lastDelivery) : 'never')
         : '<span style="color:var(--muted)">unread</span>'}</div>
-      <div class="s">${deliveryRead ? 'reports run only when sync is due'
+      <div class="s">${failing.length ? `reports reverting on ${failing.map(p => p.L.name).join(', ')}`
+        : deliveryRead ? 'reports run only when sync is due'
         : 'event source unreachable — delivery history not verified'}</div>
     </div>
   </div>`;
 
   const laneRows = perLane.map((p, i) => {
     if (!p) return `<tr><td>${laneWho(lanes[i].L)}</td><td colspan="4">${chip('crit', 'RPC error', esc(lanes[i].error))}</td></tr>`;
-    const regBad = p.reg.rows
-      ? [p.reg.rows.status, p.reg.rows.don, p.reg.rows.tag].find(c => c.level !== 'ok')
+    // Broken outranks paused on both planes: a pause that sits on top of a wrong DON family or an
+    // unlinked author must not read as "just paused". So the broken check is looked for first, among
+    // the checks that are not a switch — not taken as "the first check that is not ok".
+    const regBroken = reg.rows
+      ? [['status', reg.rows.status], ['DON family', reg.rows.don], ['tag', reg.rows.tag]]
+          .find(([, c]) => c.level !== 'ok' && !c.paused)
       : null;
-    const registration = !p.reg.rows
-      ? (p.reg.unread ? chip('warn', 'UNKNOWN', 'registry unread') : chip('crit', 'MISSING', 'workflow not registered'))
-      : regBad ? chip(regBad.level, 'MISCONFIGURED', regBad.value)
+    const registration = !reg.rows
+      ? (reg.unread ? chip('warn', 'UNKNOWN', 'registry unread') : chip('crit', 'MISSING', 'workflow not registered'))
+      : regBroken ? chip(regBroken[1].level, 'MISCONFIGURED', `${regBroken[0]}: ${regBroken[1].value}`,
+          reg.rows.status.paused ? 'The record is also PAUSED in the L1 WorkflowRegistry.' : null)
+      : reg.rows.status.paused ? chip('warn', 'PAUSED', 'the DON is not running it',
+          'The workflow record reads PAUSED in the L1 WorkflowRegistry — set by its owner; the DON runs no lane of it.')
       : chip('ok', 'ACTIVE', `<span class="mono">${esc(CRE_WORKFLOW_NAME)}</span> · one record, four lanes`);
-    const gateBad = p.gate.find(c => c.level !== 'ok');
-    const gate = gateBad
-      ? chip(gateBad.level, gateBad.level === 'crit' ? 'BLOCKED' : 'UNKNOWN', gateBad.key)
+    const gateBad = p.gate.find(c => c.level === 'crit'), gateUnread = p.gate.find(c => c.level !== 'ok' && !c.paused);
+    const gate = gateBad ? chip('crit', 'BLOCKED', gateBad.fail)
+      : p.gate.some(c => c.paused) ? chip('warn', 'PAUSED', 'triggerSync off the allow-list',
+          'CREReceiver.isCallAllowed(SyncTrigger, triggerSync) is false: a report would be rejected with CallNotAllowed.')
+      : gateUnread ? chip('warn', 'UNKNOWN', gateUnread.key)
       : chip('ok', 'ARMED');
+    // What the failed reports themselves cannot say is WHY. Two readings sit next to the verdict instead
+    // of a guess, each named for what it measures, because they are NOT the same quantity: the estimate is
+    // for a transaction of its own (its base cost and, on Arbitrum, its L1 data fee included; the
+    // forwarder's and CREReceiver's work left out), while writeGasLimit caps the whole report, of which
+    // the receiver call gets less and the trigger less again. On 2026-12-13 the estimate read ≈655k under
+    // a 750,000 limit and the reports were running out of gas. Observations to start from — the trace of
+    // the failed transaction is the diagnosis.
+    const gasLimit = Number(paramsSrc?.writeGasLimit);
+    const failNote = !p.del.fails ? '' : `<div class="cell-note" title="${esc('The estimate is eth_estimateGas for a transaction sent from CREReceiver straight to SyncTrigger: it includes that transaction’s base cost and, on Arbitrum, its L1 data fee, and leaves out what the forwarder and CREReceiver spend before the call. writeGasLimit caps the whole report transaction; the receiver call gets less than that, and the trigger less again. The two are not like for like — a report can run out of gas with the estimate below the limit.')}">last ${ago(p.del.fails.last.ts)} · ${
+      p.d.syncGas != null
+        ? `triggerSync() simulated on its own succeeds, est. ≈${Math.round(Number(p.d.syncGas) / 1000)}k gas as a separate transaction`
+        : 'triggerSync() simulated on its own: no successful simulation'
+      } · ${!(Number.isFinite(gasLimit) && gasLimit > 0)
+        ? 'the report’s writeGasLimit is not known to this page'
+        // A limit belongs to each report; what this page reads is the record as it is NOW. So the number
+        // is named for what it is: nothing when no record was read, this repo's copy when the record
+        // does not attest to it, and otherwise the record's current limit — which an update may have
+        // changed since the failed report was sent (the record keeps no time of its last update).
+        : !cons
+          ? `this repo’s config sets writeGasLimit ${gasLimit.toLocaleString('en-US')}; this page read no registered record, so the limit these reports ran under is not known`
+        : paramsOrigin === 'repo'
+          ? `this repo’s config sets writeGasLimit ${gasLimit.toLocaleString('en-US')}, but the registered workflow does not attest to that config — these reports may have run under another limit`
+          : `the registered workflow’s writeGasLimit is now ${gasLimit.toLocaleString('en-US')} and covers the whole delivery — not like for like; a report sent before the record’s last update ran under the limit registered then`
+      } · <a href="${p.L.explorer}/tx/${p.del.fails.last.tx}" target="_blank" title="${p.del.fails.last.tx}">last failed tx&thinsp;↗</a></div>`;
     return `<tr>
       <td>${laneWho(p.L)}</td>
       <td>${registration}</td>
       <td>${gate}</td>
-      <td>${chip(p.del.level, p.del.label, p.del.note)}</td>
+      <td>${chip(p.del.level, p.del.label, p.del.note, p.del.title ?? p.del.note)}${failNote}</td>
       <td><span class="num"><div class="m">${p.del.last ? ago(p.del.last) : '—'}</div>
-          <div class="s">${p.del.last ? new Date(p.del.last * 1000).toLocaleString() : 'no accepted report'}</div></span></td>
+          <div class="s">${p.del.last ? new Date(p.del.last * 1000).toLocaleString()
+            : p.del.n == null ? 'history not loaded' : 'no accepted report'}</div></span></td>
     </tr>`;
   }).join('');
 
@@ -510,6 +593,7 @@ function renderAutomation() {
     </div>
     ${automation.regError ? `<div class="err-banner">✕ registry unreadable: ${esc(automation.regError)}</div>` : ''}
     ${automation.logErrors.length ? `<div class="err-banner">⚠ event source unreachable: ${automation.logErrors.map(esc).join(', ')} · showing cached history<button class="retry" data-action="automation-retry">⟳ retry</button></div>` : ''}
+    ${automation.attemptErrors.length ? `<div class="err-banner">⚠ forwarder log unreachable: ${automation.attemptErrors.map(esc).join(', ')} · a reverted report would not show<button class="retry" data-action="automation-retry">⟳ retry</button></div>` : ''}
     <div class="scroll-x"><table class="syncm">
       <tr><th>Lane</th><th>Workflow</th><th>Author gate</th><th>Delivery</th><th>Last accepted report</th></tr>
       ${laneRows}
@@ -657,6 +741,30 @@ export async function refreshAutomationState(lanes) {
   automation.regs = regs;
   automation.regError = regError;
   renderAutomation();
+}
+// On failure the lane's rows are dropped, not kept: a stale list would go on saying "failing" or "not
+// failing" about a sync it has no fresh evidence for. Unread is shown as unread.
+//
+// One run at a time: a second caller (the retry button during a refresh) joins the run in flight. Two
+// overlapping runs could each win on different lanes and leave rows from one beside errors from the
+// other — a lane unread with no banner saying so. And each lane's read has a deadline: an endpoint that
+// never answers leaves that lane unread and says so, instead of holding the run and its origin's queue.
+// Two minutes, not less: the public endpoints are paced one request a second per origin, and on a cold
+// load this read waits its turn behind the Activity tab's catch-up on the same origin.
+const ATTEMPTS_DEADLINE_MS = 120_000;
+let attemptsRun = null;
+export function refreshAutomationAttempts() {
+  attemptsRun ??= (async () => {
+    const results = await Promise.all(LANES.map(L => reportAttempts(L, AbortSignal.timeout(ATTEMPTS_DEADLINE_MS))
+      .then(rows => { automation.attempts[L.name] = rows; return { L }; })
+      .catch(e => {
+        delete automation.attempts[L.name];
+        return { L, error: e?.name === 'TimeoutError' ? `no answer in ${ATTEMPTS_DEADLINE_MS / 1000} s` : e.message };
+      })));
+    automation.attemptErrors = results.filter(r => r.error).map(r => `${r.L.name} (${r.error})`);
+    renderAutomation();
+  })().finally(() => { attemptsRun = null; });
+  return attemptsRun;
 }
 export async function refreshAutomationLogs() {
   const results = await Promise.all(LANES.map(L => automationLogs(L)

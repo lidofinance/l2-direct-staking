@@ -23,9 +23,12 @@ export function ago(ts) {
   const h = Math.floor(s / 3600); const m = Math.floor(s % 3600 / 60);
   return (d ? d + 'd ' : '') + (h ? h + 'h ' : '') + (d ? '' : m + 'm ') + 'ago';
 }
+export const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 export const worst = levels => levels.includes('crit') ? 'crit' : levels.includes('warn') ? 'warn' : 'ok';
-export const chip = (level, main, sub) =>
-  `<span class="chip ${level}"><div class="m">${level === 'ok' ? '✓ ' : level === 'warn' ? '⚠ ' : level === 'crit' ? '✕ ' : ''}${main}</div>${sub ? `<div class="s">${sub}</div>` : ''}</span>`;
+// `title` is the unabridged reading: a chip in a table is one fixed-width line, and a status that needs a
+// sentence must not lose it to an ellipsis.
+export const chip = (level, main, sub, title) =>
+  `<span class="chip ${level}"${title ? ` title="${esc(title)}"` : ''}><div class="m">${level === 'ok' ? '✓ ' : level === 'warn' ? '⚠ ' : level === 'crit' ? '✕ ' : ''}${main}</div>${sub ? `<div class="s">${sub}</div>` : ''}</span>`;
 export const alink = (net, a, text) => `<a href="${net.explorer}/address/${a}" target="_blank" title="${a}">${text ?? short(a)}&thinsp;↗</a>`;
 export const refreshingViews = new Set();
 const REFRESH_ICON = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.4 5.4A5.8 5.8 0 1 0 13 11"/><path d="M13.4 2.7v2.7h-2.7"/></svg>`;

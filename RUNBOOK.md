@@ -50,12 +50,16 @@ Architecture lives in [`DOC.md`](DOC.md); fee math in [`docs/fees.md`](docs/fees
   # root .env — secrets tier
   L2_LIDO_DEPLOYER_PRIVATE_KEY=0x...     # Lido Deployer — signs deploy-test + handoff
   INITIAL_OWNER_PRIVATE_KEY=0x...        # Initial Owner (cold key) — signs activate + finalize
-  L2_AUTOMATION_OWNER=0x...              # Automation Owner address (declared next to its key)
-  L2_AUTOMATION_OWNER_PK=0x...           # …its key: signs deploy-automation AND the CRE workflow
+  L2_AUTOMATION_OWNER=0x...              # address of the key below; read ONLY by the keyed recipes
+                                         #   (deploy-automation, promote-automation). verify-stage2 and
+                                         #   finalize take the owner from the l2AutomationOwner anchor
+  L2_AUTOMATION_OWNER_PK=0x...           # …its key: signs deploy-automation. NOT the CRE workflow — that is
+                                         #   Safe-owned and deployed keyless (docs/cre.md §Deployment)
   DEPLOYER=0x...                         # Lido Deployer address (audit-ownership labels)
   ETHERSCAN_API_KEY=...                  # etherscan.io v2 key (one key, all 4 lanes) — for `verify-sources`
-  # DERIVED, never written here: CRE_ETH_PRIVATE_KEY (= the AO key), CRE_WORKFLOW_OWNER
-  #   (= L2_AUTOMATION_OWNER), L2_<NET>_RPC_URL (= L2_RPC_URL). A hand-written copy rots on rotation.
+  # DERIVED, never written here: L2_<NET>_RPC_URL (= RPC_<NET>_REMOTE), and — only under
+  #   CRE_SIGN_AS_AO=1 — CRE_ETH_PRIVATE_KEY (= the AO key) and CRE_WORKFLOW_OWNER
+  #   (= L2_AUTOMATION_OWNER). A hand-written copy rots on rotation.
   ```
 
   ```env
@@ -454,11 +458,13 @@ just -E .env.<network> handoff              # Deployer: sweep test residue back 
 #   Fund the production float afterwards (permissionless — `just fund-trigger` or a bare ETH transfer to the
 #   trigger); until then canSync() is false, so no production sync can fire.
 just -E .env.<network> update-cre-config    # writes deployed addrs into cre config json
-just -E .env.<network> deploy-cre-workflow  # deploy/upsert; then: just record-cre-workflow-id <network> <returned-workflow-id>
+just deploy-cre-workflow                    # keyless, one shared record for all lanes: prints unsigned upsert calldata for the
+                                            #   Automation Safe — full procedure in docs/cre.md §Deployment; then:
+                                            #   just record-cre-workflow-id <network> <returned-workflow-id>
 just -E .env.<network> verify-cre-workflow  # combined state-mate: WorkflowRegistry ACTIVE + complete L2 production state
 just -E .env.<network> verify-stage2        # verify: infra LOL-owned + production-configured, Initial Owner still admin (seal not run)
 ```
-> **Owner = LOL multisig, not the deployer.** `deploy-cre-workflow` runs `--unsigned`: it prints raw `WorkflowRegistry` calldata instead of broadcasting. Before printing, it reads `CREReceiver.getExpectedAuthor()` on-chain and **aborts if it ≠ `CRE_WORKFLOW_OWNER`** — so the workflow can't be registered under an owner the author gate would reject. Execute the calldata **from the LOL Safe**, so the Safe becomes the on-chain workflow owner and matches the `CREReceiver.expectedAuthor` pin (which `handoff` re-pins to the Safe — `deploy-test` pins it to the deployer for the simulated test). The Lido Deployer EOA only broadcasts the deploy/test/handoff txs above; it is **not** the workflow owner. See [ADR-0001](docs/adr/0001-cre-workflow-owner-multisig.md) / [DOC.md §3.2](DOC.md#32-owners--actors-and-what-they-hold).
+> **Owner = the Lido Automation Safe, not the deployer.** `deploy-cre-workflow` runs `--unsigned` and reads no private key: it prints raw `WorkflowRegistry` calldata instead of broadcasting. Before printing, it reads `CREReceiver.getExpectedAuthor()` on every lane and **aborts if any ≠ the production `workflow-owner-address` in `cre-workflows/project.yaml`** — so the workflow can't be registered under an owner the author gate would reject. Execute the calldata **from that Safe**, so the Safe becomes the on-chain workflow owner and matches the `CREReceiver.expectedAuthor` pin (which `handoff` re-pins to the Safe — `deploy-test` pins it to the deployer for the simulated test). The Lido Deployer EOA only broadcasts the deploy/test/handoff txs above; it is **not** the workflow owner. See [ADR-0001](docs/adr/0001-cre-workflow-owner-multisig.md) / [DOC.md §3.2](DOC.md#32-owners--actors-and-what-they-hold).
 > **The canary does not exercise the real DON author gate.** `simulate-sync` calls `onReport` with the **deployer** as forwarder + author — it never touches the real Keystone forwarder or the DON. A green `verify-cre-workflow` after handoff confirms only the *registry owner*. Whether the DON stamps the Safe into `metadata.workflowOwner` (so `expectedAuthor` matches) is first proven by the **first production** `CREReceiver.CallExecuted`. If reports come back `InvalidAuthor`, the DON is embedding a different address (likely the `--unsigned` artifact uploader); the fix is `LOL setExpectedAuthor(<that address>)`. This is gate **G2-author**.
 > **Guard.** The governance executor and predecessor OraclePool are sourced ONLY from the pinned per-network constants (`LIDO_L2_GOVERNANCE_EXECUTOR` / `L2_OLD_ORACLE_POOL`, cross-checked to `*.inputs.yaml` by `just verify-constants-sync`) — never from env — so a wrong executor can't be baked into the admin/`ProxyAdmin` handover (`finalize`; the canary infra is deployer-owned, then handed to the LOL multisig, never the executor). A network that has not pinned the executor reverts (`L2UpgradeGovernanceExecutorNotPinned`). See [`DOC.md` §6.3](DOC.md#63-how-the-final-state-is-verified).
 
@@ -477,8 +483,9 @@ NETWORK=<network> just finalize             # Initial Owner: revoke retired v1 +
 Required root `.env`: `INITIAL_OWNER_PRIVATE_KEY`, `L2_AUTOMATION_OWNER`,
 `L2_AUTOMATION_OWNER_PRIVATE_KEY` (or `L2_AUTOMATION_OWNER_PK`), and the deployed
 `L2_ORACLE_POOL` / `L2_SYNC_TRIGGER` / `L2_CRE_RECEIVER`. Required machine environment:
-`RPC_<NETWORK>_REMOTE`. The recipes resolve the Automation Owner and retired-v1 addresses from
-`config/state/l2.common.inputs.yaml` and `<network>.deployed.yaml`.
+`RPC_<NETWORK>_REMOTE`. `verify-stage2` and `finalize` resolve the Automation Owner and retired-v1
+addresses from `config/state/l2.common.inputs.yaml` and `<network>.deployed.yaml` and ignore an
+`L2_AUTOMATION_OWNER` in the environment; only `promote-automation` reads that variable, next to its key.
 
 Requires the real CRE canary to be accepted. **Evidence (in-tx, verify):** `finalize` first re-asserts
 the LOL-owned pool plus Automation-Owner-owned, production-configured trigger/receiver. It then ensures

@@ -16,6 +16,7 @@ Then open http://localhost:8000. GitHub Pages publishes `site/` as is.
 | `rpc.js` | ABI helpers, JSON-RPC batching and pacing, log history, Blockscout logs |
 | `ui.js` | Formatting, chips, holder labels, tab status |
 | `core.js` | Overview and Access Control |
+| `sync-status.js` | Lane sync state, shared by Overview and Automation |
 | `sync-volume.js` | Synced to L1 tile |
 | `activity.js` | Pool activity |
 | `shuttles.js` | L1 failures |
@@ -27,11 +28,89 @@ Then open http://localhost:8000. GitHub Pages publishes `site/` as is.
 | `sha256.js` | Synchronous sha256 |
 | `main.js` | Refresh loop, tabs, event wiring |
 
+## Sync states
+
+A lane with WETH due is classified once, by `dueVerdict()` in `sync-status.js`,
+and both tabs render that classification: the Sync Matrix (Overview) and the
+Delivery column (Automation). They word it differently and may grade it
+differently, because they answer different questions. The Overview asks whether
+WETH is waiting, so a due lane is at least a warning. Delivery asks whether the
+report path is at fault, so a due lane inside its normal wait is ok. They cannot
+disagree about which case a lane is in.
+
+The first row that applies wins.
+
+| Sync Matrix | Level | Delivery column | What was read |
+|---|---|---|---|
+| `UNREADABLE` | critical | `UNKNOWN` | `shouldSyncAmount()` or `canSync()` did not answer. |
+| `BLOCKED` | critical | `DUE, BLOCKED` | WETH is due and `canSync()` is false: float below `getMaxFees()`, `SYNC_ROLE` lost, or the pool paused. |
+| `SYNC FAILED` | critical | `FAILED` | WETH is due and the reports delivered for it reverted: the forwarder logged `ReportProcessed(receiver = CREReceiver, result = false)`, with no success since. |
+| `AUTOMATION BLOCKED` | critical | `DUE, BLOCKED` | WETH is due and a condition on the report path is broken: no workflow registered, an unknown workflow status, a wrong DON family, a tag that is not the workflow name, an author that is not link-registered or is not the workflow owner, `CREReceiver.getForwarder()` not the pinned CRE forwarder, `SyncTrigger.getForwarder()` not `CREReceiver`. |
+| `AUTOMATION PAUSED` | warn | `DUE, PAUSED` | A stop switch is off: the workflow reads `PAUSED` in the L1 registry, or `isCallAllowed(SyncTrigger, triggerSync)` is false. The Sync Matrix shows it whether or not WETH is due. |
+| `UNDELIVERED` | critical | `DUE, UNDELIVERED` | WETH has been due for longer than the workflow's schedule allows, and the forwarder log was read and holds no report for it. |
+| `OVERDUE` | critical | `DUE, OVERDUE` | WETH has been due for longer than the schedule allows, and the forwarder log was not read. A report may have been delivered and reverted. |
+| `DUE` | warn | `DUE` (ok) | WETH is due and inside its normal wait. "Awaiting DON" appears only when every condition on the report path was read and holds and the forwarder log was read and holds no failed report. Otherwise the chip says which of the two is unread. |
+| `IMPAIRED` | warn | — | Nothing is due, but the next sync could not run: `canSync()` is false (a revoked `SYNC_ROLE` shows here), or the report path is broken. |
+| `COOLDOWN`, `IDLE` | ok | `IDLE`, `NEVER DELIVERED` | Nothing is due. |
+
+Hover a chip for the full sentence. The Automation tab also shows the two
+conditions behind a pause or a block in their own columns: Workflow (`ACTIVE`,
+`PAUSED`, `MISCONFIGURED`, `MISSING`) and Author gate (`ARMED`, `PAUSED`,
+`BLOCKED`). A broken condition outranks a switch that is off in every column.
+
+What these states do and do not say:
+
+- **Paused is a switch position, not an intent.** The page reads that a switch is
+  off; it cannot read why. Only the workflow status and the `triggerSync`
+  allow-list count as switches. The other documented kill switches
+  (`setForwarder` to a dead address, revoking `SYNC_ROLE`, pausing the pool)
+  show as `AUTOMATION BLOCKED` or `BLOCKED`, because on-chain they look the same
+  as a mis-wiring.
+- **A failed report belongs to the sync that is due now.** Rows are counted back
+  from the newest until a success, or until a row older than
+  `getLastExecution() + getDelay()`. A revert before that moment is the trigger
+  refusing a sync that was not needed. If either of those two reads fails, the
+  failures cannot be placed and the lane says the attempts are unread.
+- **Late is measured, liveness is not.** There is no DON heartbeat to read: an
+  idle DON and a dead one look the same until a lane is due. A lane is late once
+  it has been due for one schedule period plus 15 minutes (never less than
+  30 minutes), counted from `getLastExecution() + getDelay()`. The schedule is
+  the registered config when the record publishes it, otherwise this repo's copy;
+  a schedule the page cannot parse widens the wait to a day.
+- **The cause is not in the log.** Next to `FAILED` the Automation tab prints two
+  readings, and they are not the same quantity. The first is `eth_estimateGas`
+  for a transaction sent from `CREReceiver` straight to `SyncTrigger`: it
+  includes that transaction's base cost and, on Arbitrum, its L1 data fee, and
+  leaves out what the forwarder and `CREReceiver` spend before the call. The
+  second is the workflow's `writeGasLimit`, which caps the whole report
+  transaction; the receiver call gets less, and the trigger less again. A report
+  can run out of gas with the estimate below the limit: on 2026-12-13 the
+  estimate read about 655k under a 750,000 limit while Arbitrum's reports were
+  running out of gas. The trace of the linked transaction is the diagnosis.
+- **`report()` on the forwarder is permissionless**, and a report's signature
+  names no chain and no receiver, so an old report can be re-submitted by
+  anyone. A replay that reverts adds a failed row. A replay that lands on a due
+  lane executes the sync and adds a successful row, which clears `SYNC FAILED`.
+  That is correct about the sync, which did happen. A successful row proves a
+  sync executed; it does not prove the DON's own delivery works.
+- **The forwarder log covers about three days per lane**, read from
+  `mainnet.optimism.io` (10,000-block requests), `arb1.arbitrum.io`
+  (1,000,000), `base-rpc.publicnode.com` (50,000) and
+  `linea.gateway.tenderly.co` (100,000). The forwarder is shared by every CRE
+  consumer on the chain, which is why the ranges are this narrow. A custom RPC
+  must serve the same ranges. Each lane's read has two minutes to answer. If it
+  does not, or the log cannot be parsed, the tab says so and that lane's
+  deliveries are shown as unread, not as free of failures.
+- **Access Control still marks the allow-list as a deviation.** That tab compares
+  on-chain values with the pinned production wiring, which is a different
+  question from whether the lane is syncing.
+
 ## Automation events
 
 Recent events shows the latest 10 CREReceiver events across all lanes. Arbitrum
 and Linea read automation history from their deployment blocks through JSON-RPC.
-Base combines explorer history with the latest 300,000 blocks from JSON-RPC,
+Base combines explorer history with at least the latest 300,000 blocks from
+JSON-RPC (the window starts on a 50,000-block boundary so its pages stay cached),
 replacing explorer and cached rows in that window while retaining older cached
 events. Gaps older than that window still depend on the explorer's history.
 RPC history and receipt reads use the selected custom endpoint when set. Custom

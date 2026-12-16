@@ -86,9 +86,12 @@ test('automation head and logs honor custom RPC endpoints with bounded history r
       const body = JSON.parse(init.body);
       const reply = call => {
         methods.push(call.method);
-        if (call.method === 'eth_getLogs')
+        if (call.method === 'eth_getLogs') {
           assert.ok(Number(call.params[0].toBlock) - Number(call.params[0].fromBlock) <
             (L.automationBlockRange ?? L.logsBlockRange));
+          // the Base tail starts on a range boundary, so its pages keep their bounds between refreshes
+          if (L.automationRpc) assert.equal(Number(call.params[0].fromBlock) % L.automationBlockRange, 0);
+        }
         return { jsonrpc: '2.0', id: call.id,
           result: call.method === 'eth_blockNumber'
             ? '0x' + (L.name === 'Arbitrum' ? 522790846 : (L.automationFromBlock ?? 0) + 2500).toString(16) : [] };

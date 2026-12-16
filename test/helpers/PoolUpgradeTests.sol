@@ -27,33 +27,46 @@ import {UpgradeTestBase, MockBridgeAdapter} from "test/helpers/UpgradeTestBase.s
 abstract contract PoolUpgradeTests is UpgradeTestBase {
     /// @dev Mirror of `writeGasLimit` in cre-workflows/sync-automation/config.deploy.<net>.json — the gas
     ///      the CRE DON budgets for the on-chain write it transmits. Kept in lockstep with the JSON by
-    ///      `just verify-constants-sync`; measured against reality by {test_creWriteGasCarrier}.
+    ///      `just verify-constants-sync`. {test_creWriteGasCarrier} is a regression tripwire on this
+    ///      project's own share of that write — a lower bound, not the evidence that the limit is enough.
     ///
-    ///      Set from that measurement, not from a guess: the worst lane (Arbitrum) consumes ~339k for the
-    ///      receiver→trigger→`ccipSend` path, which under the same x1.25 gas-repricing projection the
-    ///      `FeeOtoD.gasLimit` carrier applies would be ~424k — 85 % of the previous 500_000 BEFORE the
-    ///      forwarder's own report/signature verification, which the DON's transaction also pays for and
-    ///      this measurement excludes. 750_000 restores real headroom on both counts. The limit is a
-    ///      ceiling, not a spend (unused gas is not burned), so over-provisioning costs nothing on-chain;
-    ///      whether CRE bills credits against the limit rather than actual usage is NOT verified — if it
-    ///      does, revisit with the measured numbers in hand.
-    uint256 internal constant CRE_WRITE_GAS_LIMIT = 750_000;
+    ///      Two sizings, on two different bases — do not compare their numbers.
+    ///
+    ///      750_000 (2026-07) came from this carrier: the worst lane (Arbitrum) consumed ~339k for the
+    ///      receiver→trigger→`ccipSend` path, ~424k under the x1.25 gas-repricing projection the
+    ///      `FeeOtoD.gasLimit` carrier applies, plus room for the forwarder's own report/signature
+    ///      verification, which the DON's transaction also pays for and this measurement excludes.
+    ///
+    ///      1_500_000 (2026-12) comes from the delivered transactions themselves. After the lanes' WETH
+    ///      token pools were upgraded, the whole report transaction was reported at 581k–623k gas per
+    ///      lane (527k–561k before), with Arbitrum and Linea running out of gas when tested at the
+    ///      750_000 limit. On chain: 24 consecutive Arbitrum reports of 2026-12-12/13 carried a ~750k gas limit, used
+    ///      ~699k and were recorded by the forwarder as `ReportProcessed(result = false)`; Base's
+    ///      report of 2026-12-11 succeeded using 629_861 of 750_000. A transaction runs out before its
+    ///      usage reaches its limit, because each nested call is handed only part of the gas that
+    ///      remains — so the limit must clear the usage by a margin, and 84 % utilization on a lane that
+    ///      still passed was not one. Doubling gives ~2.4x the highest reported usage and stays far
+    ///      inside CRE's 10_000_000-gas per-transaction quota.
+    ///
+    ///      The limit is a ceiling, not a spend (unused gas is not burned), so over-provisioning costs
+    ///      nothing on-chain; whether CRE bills credits against the limit rather than actual usage is NOT
+    ///      verified — if it does, revisit with the measured numbers in hand.
+    uint256 internal constant CRE_WRITE_GAS_LIMIT = 1_500_000;
 
     /// @dev Regression tolerance over the recorded per-lane baseline in {_creWriteGasBaseline}.
     ///      The budget-utilization check alone is a weak tripwire — headroom deliberately sized for the
     ///      forwarder verification and future gas repricing would also silently absorb a real regression
-    ///      in THIS code (at a 750_000 budget an 80 % bar only trips at 600_000, ~77 % above what the
-    ///      worst lane actually consumes). So the tripwire is pinned to the measurement, not the budget.
+    ///      in THIS code (at a 1_500_000 budget an 80 % bar only trips at 1_200_000, ~3.5x what the
+    ///      worst lane's carrier recorded). So the tripwire is pinned to the measurement, not the budget.
     uint256 internal constant CRE_WRITE_GAS_REGRESSION_BPS = 13_500; // measured baseline + 35 %
 
-    /// @notice `writeGasLimit` adequacy carrier (A.10 `validatedBy`): measures the gas the DON-delivered
-    ///         write actually consumes — `CREReceiver.onReport` (report decode + author gate + allow-list
-    ///         lookup) → `SyncTrigger.triggerSync` → `CustomSender.sync` → CCIP `ccipSend` with the WETH
-    ///         transfer — and asserts it fits the configured budget with headroom. Without this the 500_000
-    ///         in the workflow config is an assumption, and an under-budget write fails in the most
-    ///         expensive way available: the report is delivered, the write reverts out of gas, no
-    ///         `CallExecuted` is emitted, and the symptom is indistinguishable from a credit outage or a
-    ///         wrong author pin.
+    /// @notice `writeGasLimit` lower-bound carrier and regression tripwire: measures the gas this
+    ///         project's part of the DON-delivered write consumes — `CREReceiver.onReport` (report decode
+    ///         + author gate + allow-list lookup) → `SyncTrigger.triggerSync` → `CustomSender.sync` → CCIP
+    ///         `ccipSend` with the WETH transfer — and asserts it fits the configured budget with
+    ///         headroom. It matters because an under-budget write fails in the most expensive way
+    ///         available: the report is delivered, the write reverts out of gas, no `CallExecuted` is
+    ///         emitted, and the symptom is indistinguishable from a credit outage or a wrong author pin.
     ///
     ///         Deliberately SELF-CONTAINED — it deploys its own pool + pair on the fork instead of going
     ///         through {_bindCanaryL2}, which requires the deployer-owned canary fingerprint that no lane
@@ -62,8 +75,10 @@ abstract contract PoolUpgradeTests is UpgradeTestBase {
     ///         Caveat, stated not hidden (same discipline as the `FeeOtoD.gasLimit` carrier below): the
     ///         figure is a LOWER BOUND on what `writeGasLimit` must cover. It starts at the receiver's
     ///         entry point, so it omits the `KeystoneForwarder`'s own report/signature verification, which
-    ///         is inside the DON's transaction but outside this project's code. The 80 % adequacy bar below
-    ///         is what reserves room for it.
+    ///         is inside the DON's transaction but outside this project's code. Delivered report
+    ///         transactions used roughly twice this figure, so passing the 80 % bar below does NOT show the
+    ///         limit is adequate: the limit is sized from the delivered transactions (see
+    ///         {CRE_WRITE_GAS_LIMIT}), and this test only catches a regression in the measured path.
     function test_creWriteGasCarrier() public {
         L2UpgradeConfig memory cfg = _canaryCfg(); // low min-amount + delay: a small seed syncs at once
         address author = makeAddr("creWriteGasAuthor"); // stands in for the CRE workflow owner

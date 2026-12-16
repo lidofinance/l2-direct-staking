@@ -1,6 +1,6 @@
 {
   "receiverAddress": "0xYOUR_CRE_RECEIVER_ADDRESS",
-  "writeGasLimit": "750000",
+  "writeGasLimit": "1500000",
   "targetAddress": "0xYOUR_SYNC_TRIGGER_ADDRESS",
   "lanes": [
     {
