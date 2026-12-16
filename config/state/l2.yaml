@@ -193,7 +193,7 @@ l2:
         SENDER: *l2CustomSender
         DEST_CHAIN_SELECTOR: *ethMainnetCcipChainSelector
         WNATIVE: *l2Weth
-        owner: *l2AutomationOwner # AO owns the sync levers; GovExec keeps the kill switch via CustomSender SYNC_ROLE admin, DOC §3.4
+        owner: *l2AutomationOwner # the Lido Automation Safe owns the sync levers; GovExec keeps the kill switch via CustomSender SYNC_ROLE admin, DOC §3.4
         getDelay: *syncDelay
         getAmounts:
           result: [*syncMinAmount, *syncMaxAmount]
@@ -213,9 +213,9 @@ l2:
       # The corresponding L1 WorkflowRegistry identity/owner/ACTIVE check is above. A zero workflow-ID
       # stub keeps undeployed lanes structurally valid but deliberately makes the combined run fail.
       checks:
-        owner: *l2AutomationOwner
+        owner: *l2AutomationOwner # the Lido Automation Safe
         getForwarder: *l2CreForwarder
-        getExpectedAuthor: *creWorkflowOwner # consolidated CRE workflow is registered by the Test Automation Safe
+        getExpectedAuthor: *creWorkflowOwner # consolidated CRE workflow is registered by the Lido Automation Safe
         isCallAllowed:
           - args: [*l2SyncTrigger, "0x340b2b0b"] # triggerSync()
             result: true

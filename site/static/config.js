@@ -115,15 +115,24 @@ LANES.forEach(l => NAMES[l.sender.toLowerCase()] = 'CustomSender');
 //     workflowId can never be re-derived after the fact: it is an identity here, never a check.
 // Regenerate both constants with `just cre-workflow-hash`, which fails when they drift from the file.
 export const CRE_WORKFLOW_NAME = 'direct-staking-sync';
-export const CRE_CONFIG_SHA256 = '616ad39dc51a89da3913e43048e2e1150f99149436b13b2c87e45ba0ce5ce97d';
-// sha256 of cre-workflows/sync-automation/main.ts — the WHOLE workflow, one file, which is what makes a
-// single source digest mean anything. Published on-chain in the record's `attributes` at registration
-// and re-checkable here against a file the reader supplies. Regenerate with `just cre-workflow-hash`.
+export const CRE_CONFIG_SHA256 = '1ce06ee561aa7a8f333dd3ddcd5e22f7ec7aed9c0a9b38a9c9c8bc7378498b3f';
+// The config digest the REGISTERED record attests to, read from it on 2026-12-16 (writeGasLimit 750000).
+// While this repo is ahead of the registration, a record that matches this pin reads "repo is ahead"
+// and not a mismatch. Set it to CRE_CONFIG_SHA256 once the Safe has executed the update.
+export const CRE_DEPLOYED_CONFIG_SHA256 = '616ad39dc51a89da3913e43048e2e1150f99149436b13b2c87e45ba0ce5ce97d';
+// sha256 of cre-workflows/sync-automation/main.ts — the workflow's whole SOURCE, one file. It does not
+// fix the binary: the SDK and the other dependencies are compiled in with it, and the same main.ts built
+// against another dependency set is a different program. Published on-chain in the record's
+// `attributes` at registration and re-checkable here against a file the reader supplies. Regenerate
+// with `just cre-workflow-hash`.
 export const CRE_SOURCE_SHA256 = '539b2a58b5d1cc1192508a989637008d502df02e4a7d887c28f76c9682cbbe1d';
+// sha256 of cre-workflows/sync-automation/bun.lock — the resolved versions of everything compiled in
+// beside main.ts. Attested from cre-attest/4 on; a cre-attest/3 record names no lockfile.
+export const CRE_LOCK_SHA256 = 'c319d75f611f8f7c3e8d0cca9de30d48099b379644e33eb6965832579cb21320';
 // Registered source: main.ts at c944edc. The current repo source above is used for new deployments.
 export const CRE_DEPLOYED_SOURCE_SHA256 = '539b2a58b5d1cc1192508a989637008d502df02e4a7d887c28f76c9682cbbe1d';
 // Byte-exact copy of config.deploy.json — trailing newline included, or the digest will not match.
-export const CRE_CONFIG_JSON = "{\n  \"receiverAddress\": \"0x09BdB4E8BA68d245DCb1c6fbEb1e4f13b57cc69A\",\n  \"targetAddress\": \"0x871a5cddE9813627Ff37A2895A0c9B117A664622\",\n  \"writeGasLimit\": \"750000\",\n  \"lanes\": [\n    {\n      \"chainSelectorName\": \"ethereum-mainnet-optimism-1\",\n      \"schedule\": \"0 0 * * * *\"\n    },\n    {\n      \"chainSelectorName\": \"ethereum-mainnet-arbitrum-1\",\n      \"schedule\": \"0 15 * * * *\"\n    },\n    {\n      \"chainSelectorName\": \"ethereum-mainnet-base-1\",\n      \"schedule\": \"0 30 * * * *\"\n    },\n    {\n      \"chainSelectorName\": \"ethereum-mainnet-linea-1\",\n      \"schedule\": \"0 45 * * * *\"\n    }\n  ]\n}\n";
+export const CRE_CONFIG_JSON = "{\n  \"receiverAddress\": \"0x09BdB4E8BA68d245DCb1c6fbEb1e4f13b57cc69A\",\n  \"targetAddress\": \"0x871a5cddE9813627Ff37A2895A0c9B117A664622\",\n  \"writeGasLimit\": \"1500000\",\n  \"lanes\": [\n    {\n      \"chainSelectorName\": \"ethereum-mainnet-optimism-1\",\n      \"schedule\": \"0 0 * * * *\"\n    },\n    {\n      \"chainSelectorName\": \"ethereum-mainnet-arbitrum-1\",\n      \"schedule\": \"0 15 * * * *\"\n    },\n    {\n      \"chainSelectorName\": \"ethereum-mainnet-base-1\",\n      \"schedule\": \"0 30 * * * *\"\n    },\n    {\n      \"chainSelectorName\": \"ethereum-mainnet-linea-1\",\n      \"schedule\": \"0 45 * * * *\"\n    }\n  ]\n}\n";
 
 export const NETS = [L1, ...LANES];
 export const RPC_DEFAULTS = Object.fromEntries(NETS.map(n => [n.name, n.rpc]));

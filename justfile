@@ -14,7 +14,7 @@ set dotenv-filename := [".env", x'.env.${NETWORK:-}']
 # `setup-cre-cli` installs exactly this tag into `CRE_DIR` (gitignored, inside the repo — the
 # upstream installer would write to $HOME and edit your shell rc). Bump the tag here and re-run
 # `just setup-cre-cli`; the recipe is a no-op when the installed binary already reports it.
-CRE_CLI_VERSION := "v1.27.0"
+CRE_CLI_VERSION := "v1.43.0"
 CRE_DIR := justfile_directory() / ".cre"
 
 # Default recipe: list all available recipes (runs on bare `just`).
@@ -582,13 +582,11 @@ verify-externals-coverage:
     #                     asserts the retired trigger's immutable SENDER / DEST_CHAIN_SELECTOR / WNATIVE
     #                     and its getForwarder → the retired receiver, so a mistyped anchor fails loudly
     #                     rather than making the de-role assertion pass vacuously.
-    #   l2AutomationOwner — a migration-time CHOICE of key holder, not a fixed third-party fact, and it
-    #                     was deliberately NOT promoted to a MigrationConstants constant (the address
-    #                     lives in the root .env beside its signing key). Its cross-check is therefore at
-    #                     runtime, not lint time: `just env-doctor` proves anchor == L2_AUTOMATION_OWNER
-    #                     == the address the signing key derives to. Promote it to a constant (and drop
-    #                     this entry) if the AO ever becomes a fixed, long-lived address.
-    #   creWorkflowOwner — the Test Automation Safe that owns the consolidated CRE registration;
+    #   l2AutomationOwner — owner() of SyncTrigger and CREReceiver: the Lido Automation Safe, the same
+    #                     address as creWorkflowOwner. An operational choice of holder, not a deploy
+    #                     input, so no MigrationConstants constant pins it; its oracle is the chain —
+    #                     state-mate asserts both owner() rows against it on every lane.
+    #   creWorkflowOwner — the Lido Automation Safe that owns the consolidated CRE registration;
     #                     `deploy-cre-workflow` cross-checks it against every CREReceiver author pin.
     #   creWorkflowRegistry — Chainlink's shared Ethereum registry; independently checked on-chain
     #   creWorkflowId — content-derived workflow deployment output (zero is the fail-closed predeploy stub)
@@ -758,7 +756,9 @@ cre-registry-status:
 
     # ── Live expectedAuthor per lane (optional; also grows the owner set) ──
     declare -a AUTHORS
-    OWNERS="$AUTOMATION_OWNER $WORKFLOW_OWNER"
+    # One entry when both anchors name the same account, so its workflows are not listed twice.
+    OWNERS="$AUTOMATION_OWNER"
+    grep -qi -- "$WORKFLOW_OWNER" <<<"$OWNERS" || OWNERS="$OWNERS $WORKFLOW_OWNER"
     echo "──── author pins (L2) ────"
     for i in "${!NETS[@]}"; do
       net="${NETS[$i]}"; u="$(echo "$net" | tr '[:lower:]' '[:upper:]')"
@@ -1594,7 +1594,8 @@ verify-stage2:
     : "${L2_SYNC_TRIGGER:?L2_SYNC_TRIGGER is required; populate it from deploy-test output}"
     : "${L2_CRE_RECEIVER:?L2_CRE_RECEIVER is required; populate it from deploy-test output}"
     command -v yq >/dev/null 2>&1 || { echo "Missing required command: yq" >&2; exit 1; }
-    : "${L2_AUTOMATION_OWNER:=$(just _l2-input-anchor "$L2_NETWORK" l2AutomationOwner)}"
+    # The anchor, never the environment: a root .env may still carry the retired EOA for the keyed recipes.
+    L2_AUTOMATION_OWNER="$(just _l2-input-anchor "$L2_NETWORK" l2AutomationOwner)"
     : "${L2_AUTOMATION_OWNER:?missing l2AutomationOwner anchor in effective L2 inputs}"
     export L2_AUTOMATION_OWNER
 
@@ -1638,7 +1639,8 @@ finalize:
     : "${L2_SYNC_TRIGGER:?L2_SYNC_TRIGGER is required; populate it from deploy-test output}"
     : "${L2_CRE_RECEIVER:?L2_CRE_RECEIVER is required; populate it from deploy-test output}"
     command -v yq >/dev/null 2>&1 || { echo "Missing required command: yq" >&2; exit 1; }
-    : "${L2_AUTOMATION_OWNER:=$(just _l2-input-anchor "$L2_NETWORK" l2AutomationOwner)}"
+    # The anchor, never the environment: a root .env may still carry the retired EOA for the keyed recipes.
+    L2_AUTOMATION_OWNER="$(just _l2-input-anchor "$L2_NETWORK" l2AutomationOwner)"
     : "${L2_RETIRED_SYNC_TRIGGER:=$(yq '.. | select(anchor == "RETIRED_l2SyncTrigger")' "config/state/$L2_NETWORK.deployed.yaml" | tr -d '"' | head -n1)}"
     : "${L2_AUTOMATION_OWNER:?missing l2AutomationOwner anchor in effective L2 inputs}"
     : "${L2_RETIRED_SYNC_TRIGGER:?missing RETIRED_l2SyncTrigger anchor in config/state/$L2_NETWORK.deployed.yaml}"
@@ -1648,10 +1650,15 @@ finalize:
     forge script "$SCRIPT" --sig 'runFinalize()' --rpc-url "$L2_RPC_URL" --broadcast
 
 # Build and upload the consolidated four-lane CRE workflow, then emit unsigned WorkflowRegistry
-# calldata for the Test Automation Safe pinned in project.yaml. One registration drives all four L2s.
+# calldata for the Lido Automation Safe pinned in project.yaml. One registration drives all four L2s.
 #
-# Required env (root .env): all four RPC_<NET>_REMOTE URLs, an Ethereum RPC, and the Automation Owner
-# key the CRE CLI uses to authenticate the artifact upload. Before emitting calldata, the recipe reads
+# The registry keys a record by (owner, name, tag). With the live name this UPDATES that record in
+# place — the previous workflow ID leaves the registry, nothing has to be deleted — and the CLI copies
+# the record's current status into the calldata, because the registry refuses a status change inside
+# an update. A paused record therefore stays paused until `activateWorkflow` is executed separately.
+#
+# Required: `just cre login` (authenticates the artifact upload), all four RPC_<NET>_REMOTE URLs and an
+# Ethereum RPC. No private key is read. Before emitting calldata, the recipe reads
 # CREReceiver.getExpectedAuthor() on every lane and aborts unless all four equal the Safe owner.
 #
 # Usage: just deploy-cre-workflow
@@ -1663,11 +1670,13 @@ deploy-cre-workflow:
     command -v jq >/dev/null 2>&1 || { echo "Missing required command: jq" >&2; exit 1; }
     command -v yq >/dev/null 2>&1 || { echo "Missing required command: yq" >&2; exit 1; }
 
-    # The key authenticates the CLI upload. The on-chain owner comes from production.account in
-    # project.yaml because --unsigned puts the Safe, not this EOA, into the workflow ID and registry row.
+    # Keyless: the on-chain owner comes from production.account in project.yaml because --unsigned puts
+    # the Safe into the workflow ID and registry row, and `cre login` authenticates the artifact upload.
+    # No EOA key is read, so this recipe can only emit calldata — it cannot send a registry transaction.
     source "{{justfile_directory()}}/script/shared/cre-env.sh"
-    cre_env_export
-    cre_env_export_all_l2_rpcs
+    cre_env_export_unsigned
+    source "{{justfile_directory()}}/script/shared/cre-artifacts.sh"
+    cre_require_committed
 
     TARGET="production"
     CONFIG="config.deploy.json"
@@ -1699,14 +1708,21 @@ deploy-cre-workflow:
     # Run from the PROJECT root (cre-workflows/, holding project.yaml) and pass the workflow folder by
     # NAME: the CLI resolves <workflow-folder-path> against the project root it discovers, so `.` from
     # inside sync-automation/ resolves back to cre-workflows/ and it looks for workflow.yaml there.
+    # The record attests bun.lock, but the CLI compiles what is installed. Make node_modules the
+    # lockfile's set first (a no-op when it already is; fails if bun.lock disagrees with package.json).
+    (cd cre-workflows/sync-automation && bun install --frozen-lockfile)
+
     echo "Emitting UNSIGNED WorkflowRegistry calldata for $OWNER_CS (target $TARGET)."
     (cd cre-workflows && "$CRE" workflow deploy sync-automation --target="$TARGET" --unsigned)
     echo
     echo "===================================================================="
-    echo "The pinned CRE CLI emits empty attributes. Run 'just cre-attach-params', paste the calldata,"
-    echo "and execute the rewritten calldata from $OWNER_CS."
-    echo "Record the returned workflow ID in all four lanes with 'just record-cre-workflow-id <network> <workflow-id>',"
-    echo "then run 'NETWORK=<network> just verify-cre-workflow' for each lane."
+    echo "The pinned CRE CLI emits empty attributes. Next:"
+    echo "  CRE_CALLDATA=0x<data above> just cre-attach-params | just cre-safe-batches"
+    echo "That attaches the config/source/lockfile digests, checks the calldata against the live record and writes"
+    echo "the Safe batches under safe-txs/ for $OWNER_CS: the four lane batches first, then the one"
+    echo "Ethereum batch (docs/cre.md §Deployment)."
+    echo "After the upsert lands, record the workflow ID in all four lanes with"
+    echo "'just record-cre-workflow-id <network> <workflow-id>' and run 'NETWORK=<network> just verify-cre-workflow'."
     echo "===================================================================="
 
 # L1 admin migration (runs ONCE — shared across all networks). Grants DEFAULT_ADMIN
@@ -3489,16 +3505,29 @@ test-cre:
 test-cre-workflow:
     cd cre-workflows/sync-automation && bun test
 
-# Verify the dashboard's source/config pins and its byte-exact embedded config copy. On drift, print
+# Verify the dashboard's source/config/lockfile pins and its byte-exact embedded config copy. On drift, print
 # the replacement constants and exit non-zero so a caller cannot mistake stale pins for regenerated ones.
 cre-workflow-hash:
     @bash "{{justfile_directory()}}/script/commands/cre-workflow-hash.sh"
 
-# CRE CLI v1.27.0 hardcodes empty WorkflowRegistry attributes. Read its unsigned upsert calldata from
-# stdin (or CRE_CALLDATA), replace only attributes with the two repository digests, and print calldata
+# The CRE CLI (still true of v1.43.0) hardcodes empty WorkflowRegistry attributes. Read its unsigned upsert calldata from
+# stdin (or CRE_CALLDATA), replace only attributes with the three repository digests, and print calldata
 # for the Safe. The workflow ID stays unchanged because attributes are not an ID input.
 cre-attach-params:
     @bash "{{justfile_directory()}}/script/commands/cre-attach-params.sh"
+
+# Write the Safe Transaction Builder batches that put a new workflow build into service, under
+# safe-txs/: one `setAllowedCall(trigger, triggerSync, true)` per lane, and — when the attached upsert
+# calldata is piped in or set as CRE_CALLDATA — ONE Ethereum batch that updates the registry record and,
+# if that record is paused, activates the new workflow ID in the same Safe transaction.
+# Read-only — it checks the calldata against config/state and the live record, dry-runs each call from
+# the Safe, and sends nothing. One run = one set: earlier batches of this recipe are removed first and
+# the new ones appear only after every check passed.
+#
+# Usage: just cre-safe-batches                       (lane batches only)
+#        just cre-attach-params | just cre-safe-batches
+cre-safe-batches:
+    @bash "{{justfile_directory()}}/script/commands/cre-safe-batches.sh"
 
 # Retry an L1 MessageFailed event: dry-run (default) or send.
 retry-failed-message tx mode='dry-run' message_id='':
@@ -3514,7 +3543,7 @@ test-cre-all: test-cre test-cre-workflow
 #
 # Usage: just setup-cre       (bun deps only — `setup-cre-cli` installs the `cre` binary)
 setup-cre:
-    cd cre-workflows/sync-automation && bun install
+    cd cre-workflows/sync-automation && bun install --frozen-lockfile
 
 # Install the pinned `cre` CLI into the repo-local, gitignored `.cre/bin/` (run once after clone).
 #
@@ -3647,26 +3676,31 @@ _cre-bin:
 #
 # `cre login`, `cre account …` and `cre workflow …` all require the directory that holds
 # `project.yaml` (= cre-workflows/, NOT the repo root and NOT cre-workflows/sync-automation), and
-# project.yaml interpolates ${L1_RPC_URL} + ${L2_OPTIMISM_RPC_URL} + ${CRE_WORKFLOW_OWNER} from the
-# environment. This wrapper supplies both so the CLI cannot be run from the wrong cwd.
+# project.yaml interpolates ${L1_RPC_URL} + ${L2_<NET>_RPC_URL} from the environment. This wrapper
+# supplies both so the CLI cannot be run from the wrong cwd.
 #
 # The CLI's env spellings are DERIVED from the repo's canonical variables by
-# script/shared/cre-env.sh — `CRE_ETH_PRIVATE_KEY` from `L2_AUTOMATION_OWNER_PRIVATE_KEY`/`_PK` and
-# `CRE_WORKFLOW_OWNER` from `L2_AUTOMATION_OWNER`, with the key cross-checked against the address. So
-# no CRE_* secret is ever hand-copied into a file, and `-e/--env` is unnecessary (the CLI reads exported
-# variables); pass your own `-e` if you want it to load a file anyway.
+# script/shared/cre-env.sh. The wrapper runs KEYLESS, whatever keys the machine holds: that covers
+# everything the Safe-owned workflow needs — `login`, `workflow simulate|hash|build`, and any
+# `--unsigned` command — and no private key reaches the CLI. `-e/--env` is unnecessary (the CLI reads
+# exported variables).
 #
-# NOTE `cre account link-key` submits a transaction on ETHEREUM MAINNET (regardless of the workflow's
-# target chain) signed by that key — the Automation Owner needs mainnet ETH for gas. `cre login` stores
-# its session under $HOME (only the binary is repo-local).
+# CRE_SIGN_AS_AO=1 is the one exception: it exports `CRE_ETH_PRIVATE_KEY` from
+# `L2_AUTOMATION_OWNER_PRIVATE_KEY`/`_PK`, cross-checked against `L2_AUTOMATION_OWNER`, so the CLI can
+# sign as that EOA. `cre account link-key` then submits a transaction on ETHEREUM MAINNET signed by
+# that key. `cre login` stores its session under $HOME (only the binary is repo-local).
 #
-# Usage: just cre login · just cre account access · NETWORK=optimism just cre account list-key
+# Usage: just cre login · just cre account access · just cre workflow hash sync-automation --target=production
 cre *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
     CRE="$(just _cre-bin)"
     source "{{justfile_directory()}}/script/shared/cre-env.sh"
-    cre_env_export
+    # Keyless unless asked: the environment is chosen by the caller's intent, not by whether a key
+    # happens to be on the machine. Both branches export all four lane RPCs — the production target
+    # interpolates every one of them.
+    cre_env_export_unsigned
+    if [[ "${CRE_SIGN_AS_AO:-}" == 1 ]]; then cre_env_export; fi
     echo "cre binary: $CRE"
     echo "cwd:        $(pwd)/cre-workflows"
     cd cre-workflows

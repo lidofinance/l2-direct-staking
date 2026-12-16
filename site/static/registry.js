@@ -63,7 +63,8 @@ export function parseAttributes(hex) {
   catch { return { kind: 'binary', bytes }; }
   let json;
   try { json = JSON.parse(text); } catch { return { kind: 'text', bytes, text }; }
-  if (json && json.v === 'cre-attest/3') return { kind: 'attest', bytes, text, a: json };
+  // /4 added the lockfile digest; a /3 record is read the same way and simply attests to no lockfile.
+  if (json && (json.v === 'cre-attest/3' || json.v === 'cre-attest/4')) return { kind: 'attest', bytes, text, a: json };
   // A payload announcing itself as an attestation this page cannot check is NOT treated as one: the
   // fields it carries would be rendered as verified when nothing verified them.
   if (json && typeof json.v === 'string' && json.v.startsWith('cre-attest/'))

@@ -18,7 +18,7 @@ async function site() {
 
 // One lane whose every on-chain read is in its healthy position, and a registry holding the one ACTIVE
 // consolidated record. Each test moves exactly the fact it is about.
-async function fixture({ status = 0n, lane = {}, regs, don } = {}) {
+async function fixture({ status = 0n, lane = {}, regs, don, attributes = '0x' } = {}) {
   const s = await site();
   const L = s.LANES.find(l => l.name === 'Arbitrum');
   const d = {
@@ -28,7 +28,7 @@ async function fixture({ status = 0n, lane = {}, regs, don } = {}) {
     lastExec: BigInt(NOW - 200_000), delay: 43_200n, ...lane,
   };
   const record = ['0x' + '0'.repeat(64), s.AUTO_SAFE, 1n, status, s.CRE_WORKFLOW_NAME, '', '',
-    s.CRE_WORKFLOW_NAME, '0x', don ?? s.DON_FAMILY];
+    s.CRE_WORKFLOW_NAME, attributes, don ?? s.DON_FAMILY];
   const registry = regs === undefined ? [{ owner: s.AUTO_SAFE, workflows: [record], linked: true }] : regs;
   const path = s.automationPath(s.registrationChecks(registry), s.gateChecks(L, d, registry));
   return { ...s, L, d, registry, path };
@@ -316,12 +316,12 @@ test('overlapping refreshes of the forwarder log are one run', async () => {
 });
 
 // ── the lane table ───────────────────────────────────────────────────────────
-async function drawn({ status = 0n, don, lanes }) {
-  const f = await fixture({ status, don });
+async function drawn({ status = 0n, don, lanes, attributes, fetch, regs }) {
+  const f = await fixture({ status, don, attributes, regs });
   const { automation, refreshAutomationAttempts } = await import('../../site/static/automation.js');
   automation.regs = f.registry;
   automation.lanes = lanes ? lanes(f) : [{ L: f.L, d: f.d }];
-  globalThis.fetch = async () => ({ ok: false, status: 503, json: async () => ({}) });
+  globalThis.fetch = fetch ?? (async () => ({ ok: false, status: 503, json: async () => ({}) }));
   await refreshAutomationAttempts();
   const html = els['automation-cards'].innerHTML;
   automation.regs = null; automation.lanes = null;
@@ -340,4 +340,55 @@ test('the Workflow column shows a broken record as broken even when it is also p
 test('a paused record is reported in the header even when no lane could be read', async () => {
   const html = await drawn({ status: 1n, lanes: f => f.LANES.map(L => ({ L, error: 'HTTP 503' })) });
   assert.match(html, /workflow PAUSED — the DON is not running it/);
+});
+
+test('the failure note names the gas limit for what this page read: the record now, the repo, or nothing', async () => {
+  const { LANES, REPORT_PROCESSED_TOPIC, CRE_CONFIG_JSON } = await site();
+  const { creConfigSha } = await import('../../site/static/registry.js');
+  const L = LANES.find(l => l.name === 'Arbitrum');
+  const receiver = '0x' + L.creReceiver.slice(2).toLowerCase().padStart(64, '0');
+  // one report for the due sync, recorded by the forwarder as failed
+  const failing = () => rpc(filter => filter.address === L.creForwarder && Number(filter.toBlock) === 1_234_567
+    ? [{ topics: [REPORT_PROCESSED_TOPIC, receiver, word(1), word(2)], data: word(0), blockNumber: '0x12d000',
+        logIndex: '0x1', transactionHash: word(7), blockTimestamp: '0x' + (NOW - 3600).toString(16) }] : []);
+  const attest = config => '0x' + Buffer.from(JSON.stringify({ v: 'cre-attest/3', config, source: '0'.repeat(64) })).toString('hex');
+  const limit = Number(JSON.parse(CRE_CONFIG_JSON).writeGasLimit).toLocaleString('en-US');
+
+  const attested = await drawn({ attributes: attest(creConfigSha), fetch: failing() });
+  // the record's limit NOW — never "the report's": an update may have landed after the failed report
+  assert.match(attested, new RegExp(`the registered workflow’s writeGasLimit is now ${limit} and covers the whole delivery`));
+  assert.match(attested, /a report sent before the record’s last update ran under the limit registered then/);
+  assert.doesNotMatch(attested, /the report’s writeGasLimit/);
+
+  // the registered workflow commits to another config: the repo's number is not the failed reports' limit
+  const ahead = await drawn({ attributes: attest('616ad39dc51a89da3913e43048e2e1150f99149436b13b2c87e45ba0ce5ce97d'), fetch: failing() });
+  assert.match(ahead, new RegExp(`this repo’s config sets writeGasLimit ${limit}, but the registered workflow does not attest`));
+  assert.doesNotMatch(ahead, /the registered workflow’s writeGasLimit is now/);
+  // …and since that config is the one known to be registered, the record is behind, not unaccounted for
+  assert.match(ahead, /repo is ahead/);
+  assert.doesNotMatch(ahead, /does not match repo/);
+  // a digest that is neither this repo's nor the registered one stays a mismatch
+  assert.match(await drawn({ attributes: attest('f'.repeat(64)), fetch: failing() }), /does not match repo/);
+
+  // the registry was not read: nothing is said about what the record attests to
+  const unread = await drawn({ regs: null, fetch: failing() });
+  assert.match(unread, /this page read no registered record, so the limit these reports ran under is not known/);
+  assert.doesNotMatch(unread, /does not attest/);
+});
+
+test('the Dependencies check reads the lockfile digest of a cre-attest/4 record and claims nothing for a /3 one', async () => {
+  const { CRE_LOCK_SHA256 } = await site();
+  const { creConfigSha, parseAttributes } = await import('../../site/static/registry.js');
+  const hex = o => '0x' + Buffer.from(JSON.stringify(o)).toString('hex');
+  const v4 = lock => hex({ v: 'cre-attest/4', config: creConfigSha, source: '0'.repeat(64), lock });
+  assert.equal(parseAttributes(v4(CRE_LOCK_SHA256)).kind, 'attest');
+  assert.equal(parseAttributes(hex({ v: 'cre-attest/5' })).kind, 'attest-unknown');
+
+  const dep = html => html.split('>Dependencies</div>')[1]?.split('params-check-label')[0] ?? '';
+  assert.match(dep(await drawn({ attributes: v4(CRE_LOCK_SHA256) })), /matches repo/);
+  assert.match(dep(await drawn({ attributes: v4('f'.repeat(64)) })), /differs from repo/);
+  // the record registered before /4 says nothing about its dependencies — not a pass, not a fault
+  const v3 = dep(await drawn({ attributes: hex({ v: 'cre-attest/3', config: creConfigSha, source: '0'.repeat(64) }) }));
+  assert.match(v3, /not attested/);
+  assert.match(v3, /cre-attest\/3 record names no lockfile/);
 });

@@ -97,7 +97,7 @@ document.getElementById('cd-clear').onclick = () => {
   document.getElementById('cd-in').value = '';
   decodeCalldataInput();
 };
-[['source', 'cd-f-src'], ['config', 'cd-f-cfg']].forEach(([key, id]) =>
+[['source', 'cd-f-src'], ['config', 'cd-f-cfg'], ['lock', 'cd-f-lock']].forEach(([key, id]) =>
   document.getElementById(id).addEventListener('change', e => cdTakeFile(key, e.target.files?.[0])));
 // Pasting the source is the same check by another route — for a reviewer reading a diff in a browser
 // rather than holding the file. Byte-exact or it will not match, which is the point.

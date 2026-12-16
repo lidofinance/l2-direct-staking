@@ -1,4 +1,4 @@
-import { AUTO_OWNER, AUTO_SAFE, COMMON_DEPLOYED, CRE_CONFIG_JSON, CRE_CONFIG_SHA256, CRE_DEPLOYED_SOURCE_SHA256, CRE_WORKFLOW_NAME, DON_FAMILY, LANES, REPORT_PROCESSED_TOPIC, RPC_DEFAULTS, SYNC_TOPIC, TRIGGER_SYNC_SEL } from './config.js';
+import { AUTO_OWNER, AUTO_SAFE, COMMON_DEPLOYED, CRE_CONFIG_JSON, CRE_CONFIG_SHA256, CRE_DEPLOYED_CONFIG_SHA256, CRE_DEPLOYED_SOURCE_SHA256, CRE_LOCK_SHA256, CRE_WORKFLOW_NAME, DON_FAMILY, LANES, REPORT_PROCESSED_TOPIC, RPC_DEFAULTS, SYNC_TOPIC, TRIGGER_SYNC_SEL } from './config.js';
 import { laneData, setAutomationFacts } from './core.js';
 import { creConfigSha, findConsolidated, paramsAgreement, parseAttributes, registryData, regsUsable, WF } from './registry.js';
 import { decBool, decU, pad, RPC_CONFIRMATIONS, rpcBatch, rpcBatchChunks, rpcBlockNumber, rpcBlockTimestamps, rpcFetch, rpcHistoryLogs } from './rpc.js';
@@ -406,6 +406,10 @@ function renderAutomation() {
       // says which of the two you are looking at.
       ? (attrs.a.config === creConfigSha
           ? { level: 'ok', html: chip('ok', 'matches repo', 'config.deploy.json'), count: true }
+          // The record still attests to the config it was registered with and this repo has moved on:
+          // an update that has not landed yet, not a record nobody can account for.
+          : attrs.a.config === CRE_DEPLOYED_CONFIG_SHA256
+            ? { level: 'warn', html: chip('warn', 'repo is ahead', 'the record attests to the previously registered config.deploy.json — update pending'), count: true }
           : { level: 'crit', html: chip('crit', 'does not match repo', `<span class="mono">${esc(String(attrs.a.config ?? '—').slice(0, 16))}…</span> ≠ <span class="mono">${creConfigSha.slice(0, 16)}…</span>`), count: true })
     : attrs.kind === 'config'
       ? (a => ({ level: a.level, html: chip(a.level, a.label, a.note + (a.level === 'ok' ? '' : ' — the table below shows the CHAIN\'s')), count: true }))(
@@ -431,6 +435,15 @@ function renderAutomation() {
             : `<span class="mono">${esc(String(attrs.a.source ?? '—').slice(0, 16))}…</span> ≠ <span class="mono">${CRE_DEPLOYED_SOURCE_SHA256.slice(0, 16)}…</span>`) };
       })();
 
+  // Row 3c — the dependency set compiled in beside main.ts. The source digest cannot tell two builds of
+  // the same main.ts apart; the lockfile digest can. A difference is a warning, not a fault: this
+  // repo's dependencies may simply have moved on since the registration.
+  const lockRow = !cons || attrs.kind !== 'attest' || attrs.a.lock == null
+    ? { level: 'ok', html: chip('', 'not attested', cons && attrs.kind === 'attest' ? 'a cre-attest/3 record names no lockfile' : 'no lockfile digest is published for this record'), count: false }
+    : attrs.a.lock === CRE_LOCK_SHA256
+      ? { level: 'ok', html: chip('ok', 'matches repo', 'bun.lock'), count: true }
+      : { level: 'warn', html: chip('warn', 'differs from repo', `<span class="mono">${esc(String(attrs.a.lock).slice(0, 16))}…</span> ≠ <span class="mono">${CRE_LOCK_SHA256.slice(0, 16)}…</span> — this repo’s bun.lock is not the one registered`), count: true };
+
   // Row 4 — the addresses the params point at. A config that is internally valid but aims at the wrong
   // receiver would still register, still run, and never deliver: worth its own row, not a footnote.
   const tgtRow = !paramsSrc ? { level: 'crit', html: chip('crit', 'params unparseable', 'neither chain nor repo yielded a config'), count: true }
@@ -442,7 +455,7 @@ function renderAutomation() {
   // Same renderer the calldata explainer uses, so a lane table cannot say one thing before signing and
   // another after: one implementation, one set of issues.
   const laneTab = laneTableHtml(paramsSrc?.lanes);
-  const paramsLevel = worst([recRow, pubRow, digRow, srcRow, tgtRow].filter(r => r.count).map(r => r.level)
+  const paramsLevel = worst([recRow, pubRow, digRow, srcRow, lockRow, tgtRow].filter(r => r.count).map(r => r.level)
     .concat(cons ? laneTab.issues.map(i => i.level) : []));
 
   const paramsCard = `<div class="card">
@@ -454,6 +467,7 @@ function renderAutomation() {
       <div class="params-check"><div class="params-check-label">Registration</div>${recRow.html}</div>
       <div class="params-check"><div class="params-check-label">Config</div>${pubRow.html}</div>
       <div class="params-check"><div class="params-check-label">Source</div>${srcRow.html}</div>
+      <div class="params-check"><div class="params-check-label">Dependencies</div>${lockRow.html}</div>
       <div class="params-check"><div class="params-check-label">Config hash</div>${digRow.html}</div>
       <div class="params-check"><div class="params-check-label">Contracts</div>${tgtRow.html}</div>
     </div>
@@ -549,9 +563,17 @@ function renderAutomation() {
       p.d.syncGas != null
         ? `triggerSync() simulated on its own succeeds, est. ≈${Math.round(Number(p.d.syncGas) / 1000)}k gas as a separate transaction`
         : 'triggerSync() simulated on its own: no successful simulation'
-      } · ${Number.isFinite(gasLimit) && gasLimit > 0
-        ? `the report’s writeGasLimit, ${gasLimit.toLocaleString('en-US')}, covers the whole delivery — not like for like`
-        : 'the report’s writeGasLimit is not known to this page'
+      } · ${!(Number.isFinite(gasLimit) && gasLimit > 0)
+        ? 'the report’s writeGasLimit is not known to this page'
+        // A limit belongs to each report; what this page reads is the record as it is NOW. So the number
+        // is named for what it is: nothing when no record was read, this repo's copy when the record
+        // does not attest to it, and otherwise the record's current limit — which an update may have
+        // changed since the failed report was sent (the record keeps no time of its last update).
+        : !cons
+          ? `this repo’s config sets writeGasLimit ${gasLimit.toLocaleString('en-US')}; this page read no registered record, so the limit these reports ran under is not known`
+        : paramsOrigin === 'repo'
+          ? `this repo’s config sets writeGasLimit ${gasLimit.toLocaleString('en-US')}, but the registered workflow does not attest to that config — these reports may have run under another limit`
+          : `the registered workflow’s writeGasLimit is now ${gasLimit.toLocaleString('en-US')} and covers the whole delivery — not like for like; a report sent before the record’s last update ran under the limit registered then`
       } · <a href="${p.L.explorer}/tx/${p.del.fails.last.tx}" target="_blank" title="${p.del.fails.last.tx}">last failed tx&thinsp;↗</a></div>`;
     return `<tr>
       <td>${laneWho(p.L)}</td>

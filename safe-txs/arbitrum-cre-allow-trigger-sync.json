@@ -1,0 +1,45 @@
+{
+  "version": "1.0",
+  "chainId": "42161",
+  "createdAt": 1797422486000,
+  "meta": {
+    "name": "arbitrum: allow CREReceiver → SyncTrigger.triggerSync()",
+    "description": "Automation Safe 0x23AC4BF8ca7345eE533B12705aF40F69060D9b5b calls CREReceiver(0x09BdB4E8BA68d245DCb1c6fbEb1e4f13b57cc69A).setAllowedCall(0x871a5cddE9813627Ff37A2895A0c9B117A664622, 0x340b2b0b triggerSync(), true): the lane accepts the workflow's reports.",
+    "txBuilderVersion": "1.16.5",
+    "createdFromSafeAddress": "0x23AC4BF8ca7345eE533B12705aF40F69060D9b5b",
+    "createdFromOwnerAddress": ""
+  },
+  "transactions": [
+    {
+      "to": "0x09BdB4E8BA68d245DCb1c6fbEb1e4f13b57cc69A",
+      "value": "0",
+      "data": "0x2b370b67000000000000000000000000871a5cdde9813627ff37a2895a0c9b117a664622340b2b0b000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001",
+      "contractMethod": {
+        "name": "setAllowedCall",
+        "payable": false,
+        "inputs": [
+          {
+            "internalType": "address",
+            "name": "target",
+            "type": "address"
+          },
+          {
+            "internalType": "bytes4",
+            "name": "selector",
+            "type": "bytes4"
+          },
+          {
+            "internalType": "bool",
+            "name": "allowed",
+            "type": "bool"
+          }
+        ]
+      },
+      "contractInputsValues": {
+        "target": "0x871a5cddE9813627Ff37A2895A0c9B117A664622",
+        "selector": "0x340b2b0b",
+        "allowed": "true"
+      }
+    }
+  ]
+}

@@ -28,7 +28,7 @@ const LANES = [
 const config = (over: Record<string, unknown> = {}) => ({
   receiverAddress: RECEIVER,
   targetAddress: TARGET,
-  writeGasLimit: "750000",
+  writeGasLimit: "1500000",
   lanes: LANES,
   ...over,
 });
@@ -104,7 +104,7 @@ describe("planLanes", () => {
       expect(lane.schedule).toBe(LANES[i].schedule);
       expect(lane.receiverAddress).toBe(RECEIVER);
       expect(lane.targetAddress).toBe(TARGET);
-      expect(lane.writeGasLimit).toBe("750000");
+      expect(lane.writeGasLimit).toBe("1500000");
     });
   });
 

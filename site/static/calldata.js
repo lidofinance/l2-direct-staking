@@ -1,5 +1,5 @@
 import { automation, laneTableHtml, regAttest } from './automation.js';
-import { CRE_CONFIG_JSON, CRE_CONFIG_SHA256, CRE_SOURCE_SHA256, CRE_WORKFLOW_NAME, DON_FAMILY, L1 } from './config.js';
+import { CRE_CONFIG_JSON, CRE_CONFIG_SHA256, CRE_LOCK_SHA256, CRE_SOURCE_SHA256, CRE_WORKFLOW_NAME, DON_FAMILY, L1 } from './config.js';
 import { bytesOfHex, creConfigSha, paramsAgreement, parseAttributes, regsUsable, WF } from './registry.js';
 import { sha256Hex } from './sha256.js';
 import { chip, esc, holder, short, worst, ZERO } from './ui.js';
@@ -140,15 +140,19 @@ function cdExplainUpsert(a) {
     attrLevel = 'warn';
     attrNote = 'EMPTY — nothing about the deployed config or source would be observable. Re-emit with `just cre-attach-params` first';
   } else if (parsedAttrs.kind === 'attest') {
-    // Two digests, each checked against a file this page can hash. The row reports the weaker of the two
-    // checks; the artifact table below gives the per-file verdicts.
+    // Three digests, each checked against a file this page can hash. The row reports the weakest of the
+    // checks; the artifact table below gives the per-file verdicts. A cre-attest/3 payload carries no
+    // lockfile digest: readable, but it says nothing about the dependencies, so it is not a clean pass.
     const a = parsedAttrs.a;
     const cfgOk = a.config === creConfigSha;
     const srcOk = a.source === CRE_SOURCE_SHA256;
-    attrLevel = !cfgOk || !srcOk ? 'crit' : 'ok';
+    const lockOk = a.lock == null ? null : a.lock === CRE_LOCK_SHA256;
+    attrLevel = !cfgOk || !srcOk || lockOk === false ? 'crit' : lockOk == null ? 'warn' : 'ok';
     attrNote = !cfgOk ? 'attested config digest is NOT this repo\'s — different parameters would be deployed'
       : !srcOk ? 'attested source digest is NOT this repo\'s main.ts — that is different code'
-      : 'both digests match this repo — re-hash either file below to confirm';
+      : lockOk === false ? 'attested lockfile digest is NOT this repo\'s bun.lock — built against other dependencies'
+      : lockOk == null ? 'config and source match, but this payload names no lockfile — re-emit with the current `just cre-attach-params`'
+      : 'all three digests match this repo — re-hash any file below to confirm';
   } else if (parsedAttrs.kind === 'config') {
     params = parsedAttrs.config;
     const agree = paramsAgreement(attrHex, params, CRE_CONFIG_JSON, repoParsed);
@@ -157,7 +161,7 @@ function cdExplainUpsert(a) {
       : `${agree.note} — the lanes below are what this payload would actually publish`;
   } else if (parsedAttrs.kind === 'attest-unknown') {
     attrLevel = 'crit';
-    attrNote = `attestation version ${esc(String(parsedAttrs.a.v))} — this page checks cre-attest/3 and cannot verify this payload`;
+    attrNote = `attestation version ${esc(String(parsedAttrs.a.v))} — this page checks cre-attest/3 and /4 and cannot verify this payload`;
   } else {
     attrLevel = 'crit';
     attrNote = 'neither a cre-attest payload nor a workflow config — do not sign metadata nobody can read';
@@ -168,12 +172,16 @@ function cdExplainUpsert(a) {
     rows.push(cdRow('· attested config', short('0x' + String(a.config ?? '')), a.config === creConfigSha ? 'ok' : 'crit',
       a.config === creConfigSha ? 'sha256(config.deploy.json) — also an input to the workflowId above' : 'does not match this repo'));
     rows.push(cdRow('· attested source', short('0x' + String(a.source ?? '')), a.source === CRE_SOURCE_SHA256 ? 'ok' : 'crit',
-      a.source === CRE_SOURCE_SHA256 ? 'sha256(main.ts) — one file, so this covers the whole workflow' : 'does not match this repo\'s main.ts'));
+      a.source === CRE_SOURCE_SHA256 ? 'sha256(main.ts) — the workflow\'s one source file; what is compiled in beside it is the lockfile row' : 'does not match this repo\'s main.ts'));
+    rows.push(cdRow('· attested lockfile', a.lock == null ? '—' : short('0x' + String(a.lock)),
+      a.lock == null ? 'warn' : a.lock === CRE_LOCK_SHA256 ? 'ok' : 'crit',
+      a.lock == null ? 'not in this payload — the dependency set is undeclared'
+        : a.lock === CRE_LOCK_SHA256 ? 'sha256(bun.lock) — the resolved dependencies compiled into the binary' : 'does not match this repo\'s bun.lock'));
     // Neutral by design: this row states the limit of the check, it is not a finding about THIS payload.
     // Given a verdict level it would raise the headline on every clean paste and train the reader to
     // scroll past the banner.
     rows.push(cdRow('· what a match proves', 'declaration only', '',
-      'The owner writes these digests, and the uploaded artifacts are 403 to everyone but the DON. A match shows the config and source here are the ones DECLARED at registration — not that the DON executes them.'));
+      'The owner writes these digests, and the uploaded artifacts are 403 to everyone but the DON. A match shows the files here are the ones DECLARED at registration — not that the DON executes them.'));
   }
 
   rows.push(cdRow('keepAlive', String(keepAlive), keepAlive === false ? 'ok' : 'warn',
@@ -298,13 +306,15 @@ let cdLast = '';
 // record's. Kept apart so a paste cannot silently overwrite what the chain says, and vice versa.
 let cdAttest = null;
 // Files the reader dropped in, by role, with the digest computed here.
-export const cdFiles = { source: null, config: null };
+export const cdFiles = { source: null, config: null, lock: null };
 
 const CD_ROLES = [
   { key: 'config', label: 'config.deploy.json', field: 'config', pin: () => CRE_CONFIG_SHA256,
     worth: 'the deployed parameters' },
   { key: 'source', label: 'main.ts', field: 'source', pin: () => CRE_SOURCE_SHA256,
-    worth: 'the whole workflow, one file' },
+    worth: 'the workflow source, one file' },
+  { key: 'lock', label: 'bun.lock', field: 'lock', pin: () => CRE_LOCK_SHA256,
+    worth: 'the dependencies compiled in' },
 ];
 
 export function renderArtifactChecks() {
@@ -342,7 +352,7 @@ export function renderArtifactChecks() {
 export async function cdTakeFile(key, file) {
   // The label next to the button is ours as well — the native control's "no file chosen" is drawn by the
   // browser in the browser's language, so nothing here reads it or relies on it.
-  const nameEl = document.getElementById(key === 'source' ? 'cd-f-src-name' : 'cd-f-cfg-name');
+  const nameEl = document.getElementById({ source: 'cd-f-src-name', config: 'cd-f-cfg-name', lock: 'cd-f-lock-name' }[key]);
   if (!file) {
     cdFiles[key] = null;
     if (nameEl) nameEl.textContent = 'no file selected';

@@ -109,6 +109,12 @@ resolve_automation_owner_key() {
   printf '%s\n' "$key"
 }
 
+# The one place the DON family default lives (`just verify-constants-sync` reads it from this line and
+# ties it to the creDonFamily anchor), shared by the keyed and the keyless export.
+cre_env_export_don_family() {
+  export CRE_CLI_DON_FAMILY="${CRE_CLI_DON_FAMILY:-zone-a}"
+}
+
 # Export everything the `cre` CLI and cre-workflows/project.yaml interpolate:
 #   CRE_ETH_PRIVATE_KEY   ← L2_AUTOMATION_OWNER_PRIVATE_KEY / _PK
 #   CRE_WORKFLOW_OWNER    ← an explicit value if set, else L2_AUTOMATION_OWNER
@@ -142,7 +148,7 @@ cre_env_export() {
   # deploy quota is granted PER DON FAMILY — `just env-doctor` reads
   # `getMaxWorkflowsPerUserDON(owner, zone-a)`, and a workflow registered on a different family than the
   # one that check reports would make that evidence meaningless.
-  export CRE_CLI_DON_FAMILY="${CRE_CLI_DON_FAMILY:-zone-a}"
+  cre_env_export_don_family
   # Assign first, THEN export: `export V="$(cmd)"` reports export's own status, so a failing
   # resolve_l1_rpc would be swallowed and an empty URL exported.
   local l1
@@ -159,6 +165,25 @@ cre_env_export() {
   fi
 
   echo "cre-env: workflow owner $CRE_WORKFLOW_OWNER (key verified) · L1 $(cre_env_host "$L1_RPC_URL")${net:+ · lane $net $(cre_env_host "${L2_RPC_URL:-}")}"
+}
+
+# Keyless export for the Safe-owned (`--unsigned`) path. The CLI takes the workflow owner from
+# `<target>.account.workflow-owner-address` whenever `--unsigned` is set and never reads a private key
+# for it; without a key it can only EMIT calldata, which is exactly what a Safe-owned registration
+# needs. So this path deliberately UNSETS `CRE_ETH_PRIVATE_KEY`: an unsigned recipe that cannot sign
+# cannot send a registry transaction from an EOA by accident, and no EOA key has to exist on the
+# machine that prepares the Safe's calldata. Artifact upload is authenticated by `cre login`.
+cre_env_export_unsigned() {
+  unset CRE_ETH_PRIVATE_KEY CRE_WORKFLOW_OWNER
+  cre_env_export_don_family
+  local l1
+  l1="$(resolve_l1_rpc)" || return 1
+  export L1_RPC_URL="$l1"
+  cre_env_export_all_l2_rpcs || return 1
+  # The retained single-lane targets interpolate ${L2_RPC_URL}; give it a value so loading project.yaml
+  # does not depend on which lane overlay happens to be loaded.
+  export L2_RPC_URL="${L2_RPC_URL:-$L2_OPTIMISM_RPC_URL}"
+  echo "cre-env: keyless (unsigned calldata only) · L1 $(cre_env_host "$L1_RPC_URL")"
 }
 
 # Host-only rendering of an RPC URL — these carry API keys in the path, so never echo them whole.

@@ -69,7 +69,8 @@ data="$(jq -er '.[0].data' <<<"$logs")"
 if [[ ! "$message_id" =~ ^0x[0-9a-fA-F]{64}$ || ! "$data" =~ ^0x([0-9a-fA-F]{2})+$ ]]; then
   die "Malformed MessageFailed event"
 fi
-decoded="$(cast decode-abi --input --json "$signature" "$data")"
+# cast ≥ 1.8 wraps --json output in {schema_version, success, data}; older builds print the bare array.
+decoded="$(cast decode-abi --input --json "$signature" "$data" | jq -c 'if type == "object" then .data else . end')"
 if ! jq -e --arg id "$message_id" '.[0][0] | ascii_downcase == ($id | ascii_downcase)' \
   <<<"$decoded" >/dev/null; then
   die "MessageFailed topic and payload message IDs differ"

@@ -49,7 +49,7 @@ if [[ -n "$AO_KEY" ]]; then
     INFO "Automation Owner key = set (via L2_AUTOMATION_OWNER_PK)"
   fi
 else
-  BAD "Automation Owner key unset — set L2_AUTOMATION_OWNER_PRIVATE_KEY (or L2_AUTOMATION_OWNER_PK) in the root .env"
+  INFO "Automation Owner key = unset (not needed: the Safe-owned CRE workflow is deployed keyless)"
 fi
 if [[ -n "${CRE_ETH_PRIVATE_KEY:-}" ]]; then
   BAD "CRE_ETH_PRIVATE_KEY is set in the environment — it is DERIVED from the Automation Owner key; a hand-written copy will rot on rotation. Remove it from .env."
@@ -103,9 +103,8 @@ if L1="$(resolve_l1_rpc 2>/dev/null)"; then
     OWNER_WEI="$(cast balance "$WORKFLOW_OWNER" --rpc-url "$L1" 2>/dev/null || echo 0)"
     OWNER_WEI="${OWNER_WEI%%[*}"
     OWNER_WEI="${OWNER_WEI%% *}"
-    [[ "$OWNER_WEI" =~ ^[0-9]+$ && "$OWNER_WEI" =~ [1-9] ]] &&
-      OK "Workflow-owner Safe mainnet gas: $(cast from-wei "$OWNER_WEI") ETH" ||
-      BAD "Workflow-owner Safe has 0 mainnet ETH — fund it before executing registry calldata"
+    # The signer who executes a Safe transaction pays its gas, so the Safe's own balance gates nothing.
+    [[ "$OWNER_WEI" =~ ^[0-9]+$ ]] && INFO "Workflow-owner Safe balance: $(cast from-wei "$OWNER_WEI") ETH (gas is paid by the executing signer)"
     REGISTERED="$(cast call "$WF_REGISTRY" 'getWorkflowListByOwner(address,uint256,uint256)' "$WORKFLOW_OWNER" 0 20 --rpc-url "$L1" 2>/dev/null || true)"
     if [[ ! "$REGISTERED" =~ ^0x[0-9a-fA-F]+$ || ${#REGISTERED} -lt 130 ]]; then
       BAD "WorkflowRegistry: could not read workflow list"
@@ -174,7 +173,7 @@ for net in "${LANES[@]}"; do
     if [[ -z "${L2_AUTOMATION_OWNER:-}" || "$(lc "$ANCHOR_AO")" == "$(lc "$L2_AUTOMATION_OWNER")" ]]; then
       OK "l2AutomationOwner anchor == L2_AUTOMATION_OWNER ($ANCHOR_AO)"
     else
-      BAD "l2AutomationOwner anchor $ANCHOR_AO != L2_AUTOMATION_OWNER $L2_AUTOMATION_OWNER"
+      INFO "L2_AUTOMATION_OWNER in the environment ($L2_AUTOMATION_OWNER) is not the l2AutomationOwner anchor ($ANCHOR_AO): the anchor names the current owner (the Lido Automation Safe), the environment value only feeds the keyed recipes"
     fi
   else
     INFO "no l2AutomationOwner anchor yet (lane still on the LOL-owned automation pair)"
