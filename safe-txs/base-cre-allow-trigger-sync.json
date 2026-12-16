@@ -1,7 +1,7 @@
 {
   "version": "1.0",
   "chainId": "8453",
-  "createdAt": 1797422486000,
+  "createdAt": 1797426006000,
   "meta": {
     "name": "base: allow CREReceiver → SyncTrigger.triggerSync()",
     "description": "Automation Safe 0x23AC4BF8ca7345eE533B12705aF40F69060D9b5b calls CREReceiver(0x09BdB4E8BA68d245DCb1c6fbEb1e4f13b57cc69A).setAllowedCall(0x871a5cddE9813627Ff37A2895A0c9B117A664622, 0x340b2b0b triggerSync(), true): the lane accepts the workflow's reports.",
